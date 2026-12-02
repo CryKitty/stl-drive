@@ -223,10 +223,18 @@ function buildings(tile, roofs, brick, concrete) {
           const qBase = [q[0], wallBase, q[1]];
           const u = offset + start / scale;
           const v = offset + end / scale;
-          const h1 = (pTop[1] - foundation) / floor;
-          const h2 = (qTop[1] - foundation) / floor;
-          facade.triangle(pBase, pTop, qTop, tint, [u, 0, u, h1, v, h2]);
-          facade.triangle(pBase, qTop, qBase, tint, [u, 0, v, h2, v, 0]);
+          const pEave = [p[0], eaves, p[1]];
+          const qEave = [q[0], eaves, q[1]];
+          const vEave = (eaves - foundation) / floor;
+          facade.triangle(pBase, pEave, qEave, tint, [u, 0, u, vEave, v, vEave]);
+          facade.triangle(pBase, qEave, qBase, tint, [u, 0, v, vEave, v, 0]);
+          // Use the brick-only part of the facade atlas for the gable ends.
+          if (pTop[1] > eaves + 0.01) {
+            facade.triangle(pEave, pTop, qTop, tint, [0.012, 0.031, 0.012, 0.15, 0.40, 0.15]);
+          }
+          if (qTop[1] > eaves + 0.01) {
+            facade.triangle(pEave, qTop, qEave, tint, [0.012, 0.031, 0.40, 0.15, 0.40, 0.031]);
+          }
         };
         const p = ridge(a);
         const q = ridge(b);

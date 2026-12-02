@@ -133,5 +133,20 @@ export function addTrees(tile, group) {
   }
   trunks.computeBoundingSphere();
   crowns.computeBoundingSphere();
+  tile.treeMeshes = { trunks, crowns };
   group.add(trunks, crowns);
+}
+
+
+export function updateTreeDetail(tiles, x, z) {
+  for (const tile of tiles.values()) {
+    if (!tile.treeMeshes) continue;
+    const dx = Math.max(tile.x - x, x - tile.x - tile.size, 0);
+    const dz = Math.max(tile.z - z, z - tile.z - tile.size, 0);
+    const squared = dx * dx + dz * dz;
+    // Trees stay attached to their streamed tile. Cull trunks at a closer
+    // distance, and crowns once they are already deep in the distance fog.
+    tile.treeMeshes.trunks.visible = squared < 525 ** 2;
+    tile.treeMeshes.crowns.visible = squared < 850 ** 2;
+  }
 }

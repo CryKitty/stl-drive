@@ -264,6 +264,7 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
 
     visual = {}
     core_seen = set()
+    core_roof_heights = []
     for key, tile in tiles.items():
         for entry in tile["buildings"]:
             ident, _, tags, rings, _ = entry
@@ -278,8 +279,12 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
             if key in core and ident not in core_seen:
                 core_seen.add(ident)
                 core_counts[height_source] += 1
+                if detail[0] is not None:
+                    core_roof_heights.append(detail[0])
             if any(value is not None for value in detail):
                 entry.append(detail)
     labels = ("measured", "tagged", "default")
     return {"height_counts": {label: counts[label] for label in labels},
-            "core_height_counts": {label: core_counts[label] for label in labels}, "trees": trees}
+            "core_height_counts": {label: core_counts[label] for label in labels},
+            "core_measured_height_median_m": round(float(np.median(core_roof_heights)), 2) if core_roof_heights else None,
+            "trees": trees}

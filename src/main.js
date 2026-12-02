@@ -4,6 +4,7 @@ import { carRectangle } from './geo.js';
 import { DrivingDisplay } from './hud.js';
 import { Controls } from './input.js';
 import { World } from './world.js';
+import { updateTreeDetail } from './structures.js';
 import './style.css';
 
 const viewport = document.querySelector('#viewport');
@@ -144,6 +145,7 @@ async function start() {
     previousTime = now;
     const focus = requested ?? sedan;
     world.stream(focus.x, focus.z);
+    updateTreeDetail(world.tiles, focus.x, focus.z);
     if (requested) placeCar();
     const state = input.read();
     if (state.gamepad !== gamepad) {

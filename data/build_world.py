@@ -600,6 +600,9 @@ def main():
     count = visual["core_height_counts"]
     measured = count.get("measured", 0)
     coverage = measured / max(1, sum(count.values()))
+    if args.lidar_radius_km and coverage < 0.90:
+        print(f"Warning: core measured height coverage {coverage:.1%} is below the 90% target",
+              file=sys.stderr, flush=True)
     print(f"Visual coverage: {measured:,}/{sum(count.values()):,} core roofs measured ({coverage:.1%}); "
           f"{visual['trees']:,} trees; core imagery adds {core_imagery_delta:,} bytes over 512 px", flush=True)
     print(f"{snapshot}: {len(tiles)} tiles, {len(world.buildings)} OSM and {microsoft_count} Microsoft footprint polygons")
