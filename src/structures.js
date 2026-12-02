@@ -97,44 +97,54 @@ export function buildingStyle(outer, tags, height, rgb) {
   return { residential, wall, roof, ridge: point => across(point) - center, halfWidth, rise };
 }
 
-const trunkGeometry = new THREE.CylinderGeometry(0.55, 1, 1, 5);
-const mainCrown = new THREE.IcosahedronGeometry(1, 0).scale(1, 0.89, 0.95);
-const sideCrown = new THREE.IcosahedronGeometry(1, 0).scale(0.63, 0.69, 0.7).translate(-0.52, -0.11, 0.20);
-const crownGeometry = mergeGeometries([mainCrown, sideCrown]);
-mainCrown.dispose();
-sideCrown.dispose();
-const treeMaterial = new THREE.MeshLambertMaterial();
-const GREENS = [0x485e32, 0x596b39, 0x4c6735, 0x6c713d, 0x435e3f].map(hex => new THREE.Color(hex));
-const BARK = new THREE.Color(0x625346);
+function shadeTree(geometry, color) {
+  const normal = geometry.getAttribute('normal');
+  const colors = new Float32Array(normal.count * 3);
+  const tint = new THREE.Color();
+  for (let i = 0; i < normal.count; i++) {
+    const light = normal.getX(i) * -0.35 + normal.getY(i) * 0.79 + normal.getZ(i) * -0.32;
+    tint.copy(color).multiplyScalar(0.65 + Math.max(0, light) * 0.52);
+    colors.set([tint.r, tint.g, tint.b], i * 3);
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geometry;
+}
+
+const trunk = new THREE.CylinderGeometry(0.048, 0.095, 0.55, 5);
+const bark = shadeTree(trunk.toNonIndexed().translate(0, 0.275, 0), new THREE.Color(0x766452));
+const canopy = shadeTree(new THREE.IcosahedronGeometry(1, 0).scale(1, 0.35, 0.95)
+  .translate(0, 0.72, 0), new THREE.Color(0x63784a));
+const branch = shadeTree(new THREE.IcosahedronGeometry(1, 0).scale(0.62, 0.27, 0.68)
+  .translate(-0.52, 0.68, 0.20), new THREE.Color(0x586e40));
+const nearTreeGeometry = mergeGeometries([bark, canopy, branch]);
+trunk.dispose();
+bark.dispose();
+branch.dispose();
+const treeMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
 
 export function addTrees(tile, group) {
   if (!tile.trees?.length) return;
-  const trunks = new THREE.InstancedMesh(trunkGeometry, treeMaterial, tile.trees.length);
-  const crowns = new THREE.InstancedMesh(crownGeometry, treeMaterial, tile.trees.length);
+  const near = new THREE.InstancedMesh(nearTreeGeometry, treeMaterial, tile.trees.length);
+  const far = new THREE.InstancedMesh(canopy, treeMaterial, tile.trees.length);
   const transform = new THREE.Object3D();
+  const tint = new THREE.Color();
   for (let i = 0; i < tile.trees.length; i++) {
     const [x, z, height, radius] = tile.trees[i];
-    const y = sampleHeight(tile, x, z);
     const variant = noise(x, z);
-    const trunkHeight = height * (0.49 + variant * 0.08);
-    const trunkRadius = Math.max(0.13, radius * 0.094);
-    transform.position.set(x, y + trunkHeight / 2, z);
-    transform.scale.set(trunkRadius, trunkHeight, trunkRadius);
+    transform.position.set(x, sampleHeight(tile, x, z), z);
+    transform.scale.set(radius, height, radius * (0.86 + 0.24 * variant));
     transform.rotation.set(0, variant * 6.28, 0);
     transform.updateMatrix();
-    trunks.setMatrixAt(i, transform.matrix);
-    trunks.setColorAt(i, BARK);
-    const crownHeight = height * (0.32 + variant * 0.075);
-    transform.position.y = y + height - crownHeight * 0.82;
-    transform.scale.set(radius, crownHeight, radius * (0.89 + 0.19 * variant));
-    transform.updateMatrix();
-    crowns.setMatrixAt(i, transform.matrix);
-    crowns.setColorAt(i, GREENS[Math.floor(variant * GREENS.length)]);
+    near.setMatrixAt(i, transform.matrix);
+    far.setMatrixAt(i, transform.matrix);
+    tint.setRGB(0.82 + 0.21 * variant, 0.84 + 0.16 * variant, 0.80 + 0.16 * (1 - variant));
+    near.setColorAt(i, tint);
+    far.setColorAt(i, tint);
   }
-  trunks.computeBoundingSphere();
-  crowns.computeBoundingSphere();
-  tile.treeMeshes = { trunks, crowns };
-  group.add(trunks, crowns);
+  near.computeBoundingSphere();
+  far.computeBoundingSphere();
+  tile.treeMeshes = { near, far };
+  group.add(near, far);
 }
 
 
@@ -144,9 +154,9 @@ export function updateTreeDetail(tiles, x, z) {
     const dx = Math.max(tile.x - x, x - tile.x - tile.size, 0);
     const dz = Math.max(tile.z - z, z - tile.z - tile.size, 0);
     const squared = dx * dx + dz * dz;
-    // Trees stay attached to their streamed tile. Cull trunks at a closer
-    // distance, and crowns once they are already deep in the distance fog.
-    tile.treeMeshes.trunks.visible = squared < 525 ** 2;
-    tile.treeMeshes.crowns.visible = squared < 850 ** 2;
+    // Distant tiles draw one crown-only instance per tree. Near tiles
+    // draw the combined trunk and foliage in the same instanced draw.
+    tile.treeMeshes.near.visible = squared < 525 ** 2;
+    tile.treeMeshes.far.visible = squared >= 525 ** 2 && squared < 850 ** 2;
   }
 }
