@@ -1,9 +1,11 @@
 import { bounds, clamp, overlaps, roadWidth, sampleHeight, speedLimit, touchesBuilding } from './geo.js';
-import { buildTile, disposeTile } from './meshes.js';
+import { applyImagery, buildTile, disposeImagery, disposeTile } from './meshes.js';
 
 const LOAD_RADIUS = 2200;
 const DROP_RADIUS = 2800;
 const MAX_DOWNLOADS = 5;
+const MAX_IMAGE_DOWNLOADS = 5;
+const MAX_IMAGE_FAILURES = 3;
 const BUCKET = 25;
 const RETRY_MS = 3000;
 const MAX_BUILD_FAILURES = 3;
@@ -81,6 +83,9 @@ export class World {
     this.available = new Set(manifest.tiles.map(([x, z]) => key(x, z)));
     this.tiles = new Map();
     this.pending = new Map();
+    this.imagesPending = new Map();
+    this.imageFailures = new Map();
+    this.missingImagery = new Set((manifest.missingImagery ?? []).map(([i, j]) => key(i, j)));
     this.decoded = new Map();
     this.failed = new Map();
     this.buildFailures = new Map();
@@ -92,6 +97,8 @@ export class World {
     const { size } = this;
     for (const [id, tile] of this.tiles) {
       if (distanceToTile(x, z, tile.i, tile.j, size) > DROP_RADIUS) {
+        this.imagesPending.get(id)?.abort();
+        disposeImagery(tile);
         disposeTile(tile.mesh);
         this.tiles.delete(id);
       }
@@ -154,6 +161,17 @@ export class World {
         || (this.failed.get(item.id) ?? 0) > now) continue;
       this.download(item);
     }
+    if (this.manifest.imagery === 'webp' && this.imagesPending.size < MAX_IMAGE_DOWNLOADS) {
+      const nearby = Array.from(this.tiles.entries())
+        .filter(([id, tile]) => !tile.image && !this.imagesPending.has(id) && !this.missingImagery.has(id)
+          && (this.imageFailures.get(id) ?? 0) < MAX_IMAGE_FAILURES && (tile.imageRetry ?? 0) <= now)
+        .map(([id, tile]) => [distanceToTile(x, z, tile.i, tile.j, size), id, tile])
+        .filter(([distance]) => distance <= LOAD_RADIUS)
+        .sort(([a], [b]) => a - b);
+      for (const [, id, tile] of nearby.slice(0, MAX_IMAGE_DOWNLOADS - this.imagesPending.size)) {
+        this.downloadImage(id, tile);
+      }
+    }
   }
 
   async download({ id, i, j }) {
@@ -175,6 +193,42 @@ export class World {
       }
     } finally {
       if (this.pending.get(id) === request) this.pending.delete(id);
+    }
+  }
+
+  async downloadImage(id, tile) {
+    const abort = new AbortController();
+    this.imagesPending.set(id, abort);
+    try {
+      const response = await fetch(new URL(`${id}.webp`, this.base), { signal: abort.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const image = await createImageBitmap(await response.blob());
+      if (this.tiles.get(id) !== tile) {
+        image.close();
+        return;
+      }
+      applyImagery(tile, image);
+      this.imageFailures.delete(id);
+    } catch (error) {
+      if (!abort.signal.aborted) {
+        const attempts = (this.imageFailures.get(id) ?? 0) + 1;
+        this.imageFailures.set(id, attempts);
+        tile.imageRetry = performance.now() + RETRY_MS;
+        console.warn(attempts === MAX_IMAGE_FAILURES
+          ? `Aerial tile ${id} failed ${attempts} times. Using vertex-colored ground for this session.`
+          : `Aerial tile ${id} unavailable (attempt ${attempts}/${MAX_IMAGE_FAILURES}).`, error);
+      }
+    } finally {
+      this.imagesPending.delete(id);
+    }
+  }
+
+  *tilesNear(x, z, radius) {
+    for (let j = Math.floor((z - radius) / this.size); j <= Math.floor((z + radius) / this.size); j++) {
+      for (let i = Math.floor((x - radius) / this.size); i <= Math.floor((x + radius) / this.size); i++) {
+        const tile = this.tiles.get(key(i, j));
+        if (tile) yield tile;
+      }
     }
   }
 
@@ -216,7 +270,7 @@ export class World {
         || (distance === best.distance && Math.abs(alignment) <= best.alignment))) return;
       best = {
         x: px, z: pz, heading, distance, alignment: Math.abs(alignment),
-        limit: speedLimit(kind, tags, alignment >= 0),
+        limit: speedLimit(kind, tags, alignment >= 0), name: tags.name,
       };
     };
 

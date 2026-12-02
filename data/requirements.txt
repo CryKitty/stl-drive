@@ -5,3 +5,4 @@ pyproj==3.7.1
 rasterio==1.4.3
 shapely==2.1.1
 pyarrow==20.0.0
+Pillow==11.3.0

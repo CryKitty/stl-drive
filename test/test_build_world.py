@@ -1,10 +1,11 @@
 import unittest
+from math import cos
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, Point, box
 
-from data.build_world import MapData, extent, project
+from data.build_world import MapData, extent, hudson_spawn, project
 
 
 class MalformedOsmGeometryTest(unittest.TestCase):
@@ -40,3 +41,56 @@ class MalformedOsmGeometryTest(unittest.TestCase):
 
         self.assertEqual(self.handler.skipped_osm_ways, 1)
         self.assertEqual([record[0] for record in self.tile["roads"]], ["r2:0"])
+
+
+class HudsonSpawnTest(unittest.TestCase):
+    def test_parallel_roads_require_a_driveable_connection_to_choose_heading(self):
+        roads = [
+            ("hudson avenue", LineString([(0, 50), (0, 0)])),
+            ("hudson avenue", LineString([(0, -50), (0, 0)])),
+            ("hudson avenue", LineString([(90, -50), (90, 50)])),
+            ("connector", LineString([(0, -50), (30, -50)])),
+            ("manchester road", LineString([(30, -50), (30, 25), (30, 50)])),
+        ]
+        point, heading = hudson_spawn(Point(8, 25), roads)
+        self.assertEqual(point, Point(0, 25))
+        self.assertAlmostEqual(cos(heading), -1)
+
+
+class AerialBlockTest(unittest.TestCase):
+    def test_exhausted_block_does_not_prevent_another_block_from_being_built(self):
+        from collections import Counter
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from PIL import Image
+
+        from data import build_world as pipeline
+
+        attempts = Counter()
+        with TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            with patch.multiple(pipeline, IMAGE_BLOCK=2, IMAGE_PIXELS=8):
+                unavailable = pipeline.aerial_url(0, 0)
+                available = pipeline.aerial_url(2, 0)
+
+                def fetch(url, path, sources):
+                    attempts[url] += 1
+                    if url == unavailable:
+                        path.write_bytes(b"Export failed")
+                    else:
+                        Image.new("RGB", (16, 16), "#567844").save(path)
+                    sources[url] = "fixture"
+                    return path
+
+                sources = {}
+                with patch.object(pipeline, "fetch", fetch), patch.object(pipeline.time, "sleep"):
+                    images, skipped = pipeline.build_imagery([(0, 0), (1, 0), (2, 0)], cache, sources)
+
+            self.assertEqual(attempts, {unavailable: 4, available: 1})
+            self.assertEqual(skipped, 1)
+            self.assertEqual(set(images), {(2, 0)})
+            self.assertEqual(sources, {available: "fixture"})
+            with Image.open(images[2, 0]) as image:
+                self.assertEqual(image.size, (8, 8))
