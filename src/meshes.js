@@ -1,0 +1,216 @@
+import * as THREE from 'three';
+import { bounds, buildingHeight, inPolygon, overlaps, roadWidth, sampleHeight } from './geo.js';
+
+const material = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+const palettes = [0x746e58, 0x71765b, 0x535c45, 0x555f5e].map(hex => new THREE.Color(hex));
+const walls = [0x908271, 0x796659, 0xa39986, 0x7a756b, 0x9a8b73].map(hex => new THREE.Color(hex));
+const asphalt = new THREE.Color(0x4f4d49);
+const paint = new THREE.Color(0xa79971);
+
+function mesh(positions, colors) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, material);
+}
+
+function batch() {
+  const positions = [];
+  const colors = [];
+  return {
+    triangle(a, b, c, color) {
+      positions.push(...a, ...b, ...c);
+      for (let i = 0; i < 3; i++) colors.push(color.r, color.g, color.b);
+    },
+    addTo(group) {
+      if (positions.length) group.add(mesh(positions, colors));
+    },
+  };
+}
+
+function noise(x, z) {
+  const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function ground(tile) {
+  const { size, step, heights } = tile;
+  const cells = size / step;
+  const zones = tile.land.map(([type, rings]) => ({ type, rings, bounds: bounds(rings[0]) }))
+    .sort((a, b) => b.type - a.type);
+  const positions = [];
+  const colors = [];
+  const indices = [];
+  const tint = new THREE.Color();
+  for (let j = 0; j <= cells; j++) {
+    for (let i = 0; i <= cells; i++) {
+      const x = tile.x + i * step;
+      const z = tile.z + j * step;
+      const index = j * (cells + 1) + i;
+      positions.push(x, heights[index] / 100, z);
+      const probeX = Math.min(tile.x + size - 0.01, Math.max(tile.x + 0.01, x));
+      const probeZ = Math.min(tile.z + size - 0.01, Math.max(tile.z + 0.01, z));
+      const zone = zones.find(zone => overlaps(zone.bounds, [probeX, probeZ, probeX, probeZ])
+        && inPolygon(probeX, probeZ, zone.rings));
+      tint.copy(palettes[zone?.type ?? 0]).multiplyScalar(0.87 + noise(x, z) * 0.24);
+      colors.push(tint.r, tint.g, tint.b);
+      if (i < cells && j < cells) {
+        const next = index + cells + 1;
+        indices.push(index, next, index + 1, index + 1, next, next + 1);
+      }
+    }
+  }
+  const terrain = mesh(positions, colors);
+  terrain.geometry.setIndex(indices);
+  terrain.geometry.computeVertexNormals();
+  return terrain;
+}
+
+function clip(vertices, distance) {
+  const result = [];
+  for (let i = 0; i < vertices.length; i++) {
+    const a = vertices[i];
+    const b = vertices[(i + 1) % vertices.length];
+    const da = distance(a);
+    const db = distance(b);
+    const aInside = da >= 0;
+    const bInside = db >= 0;
+    if (aInside) result.push(a);
+    if (aInside !== bInside) {
+      const t = da / (da - db);
+      result.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+  }
+  return result;
+}
+
+function roadSurface(target, tile, vertices, color, lift) {
+  const rectangle = bounds(vertices);
+  const { x, z, size, step } = tile;
+  const cells = size / step;
+  const firstCol = Math.max(0, Math.floor((rectangle[0] - x) / step));
+  const firstRow = Math.max(0, Math.floor((rectangle[1] - z) / step));
+  const lastCol = Math.min(cells - 1, Math.floor((rectangle[2] - x) / step));
+  const lastRow = Math.min(cells - 1, Math.floor((rectangle[3] - z) / step));
+
+  function drape(polygon) {
+    const points = polygon.map(([px, pz]) => [px, sampleHeight(tile, px, pz) + lift, pz]);
+    for (let i = 1; i + 1 < points.length; i++) {
+      target.triangle(points[0], points[i], points[i + 1], color);
+    }
+  }
+
+  for (let row = firstRow; row <= lastRow; row++) {
+    for (let col = firstCol; col <= lastCol; col++) {
+      const left = x + col * step;
+      const top = z + row * step;
+      let polygon = clip(vertices, p => p[0] - left);
+      polygon = clip(polygon, p => left + step - p[0]);
+      polygon = clip(polygon, p => p[1] - top);
+      polygon = clip(polygon, p => top + step - p[1]);
+      const diagonal = left + top + step;
+      drape(clip(polygon, p => diagonal - p[0] - p[1]));
+      drape(clip(polygon, p => p[0] + p[1] - diagonal));
+    }
+  }
+}
+
+function normal(a, b) {
+  const dx = b[0] - a[0];
+  const dz = b[1] - a[1];
+  const length = Math.hypot(dx, dz);
+  return [dz / length, -dx / length];
+}
+
+function roads(tile, target) {
+  const tint = new THREE.Color();
+  const tileBounds = [tile.x, tile.z, tile.x + tile.size, tile.z + tile.size];
+  for (const [, kind, tags, coordinates] of tile.roads) {
+    const width = roadWidth(kind, tags);
+    const points = coordinates.filter(([x, z], i) => !i || x !== coordinates[i - 1][0] || z !== coordinates[i - 1][1]);
+    if (points.length < 2) continue;
+    const normals = points.slice(1).map((b, i) => normal(points[i], b));
+    const joins = points.map((_, i) => {
+      const a = normals[Math.max(0, i - 1)];
+      const b = normals[Math.min(normals.length - 1, i)];
+      const scale = Math.max(0.65, 1 + a[0] * b[0] + a[1] * b[1]);
+      return [(a[0] + b[0]) / scale, (a[1] + b[1]) / scale];
+    });
+    let distance = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const len = Math.hypot(dx, dz);
+      const startDistance = distance;
+      distance += len;
+      const margin = width * 1.2;
+      if (!overlaps(tileBounds, [
+        Math.min(a[0], b[0]) - margin, Math.min(a[1], b[1]) - margin,
+        Math.max(a[0], b[0]) + margin, Math.max(a[1], b[1]) + margin,
+      ])) continue;
+      const count = Math.ceil(len / 2.5);
+      const edge = (t, w) => [
+        a[0] + dx * t + w * THREE.MathUtils.lerp(joins[i][0], joins[i + 1][0], t),
+        a[1] + dz * t + w * THREE.MathUtils.lerp(joins[i][1], joins[i + 1][1], t),
+      ];
+      for (let j = 0; j < count; j++) {
+        const u = j / count;
+        const v = (j + 1) / count;
+        const half = width / 2;
+        tint.copy(asphalt).multiplyScalar(0.94 + noise(a[0] + dx * u, a[1] + dz * u) * 0.12);
+        roadSurface(target, tile, [edge(u, -half), edge(v, -half), edge(v, half), edge(u, half)], tint, 0.10);
+        const marked = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary'].includes(kind);
+        if (marked && Math.floor((startDistance + len * u) / 4) % 2 === 0) {
+          roadSurface(target, tile, [edge(u, -0.07), edge(v, -0.07), edge(v, 0.07), edge(u, 0.07)], paint, 0.12);
+        }
+      }
+    }
+  }
+}
+
+function buildings(tile, target) {
+  const tint = new THREE.Color();
+  for (const [, , tags, polygon, foundation] of tile.buildings) {
+    const [outer, ...holes] = polygon;
+    const height = foundation + buildingHeight(tags);
+    const vector = ring => ring.map(([x, z]) => new THREE.Vector2(x, z));
+    const faces = THREE.ShapeUtils.triangulateShape(vector(outer), holes.map(vector));
+    const vertices = polygon.flat();
+    const top = ([x, z]) => [x, height, z];
+    const base = ([x, z]) => [x, foundation - 0.65, z];
+    const color = walls[Math.floor(noise(...outer[0]) * walls.length)];
+    tint.copy(color).multiplyScalar(0.76);
+    for (const [a, b, c] of faces) {
+      target.triangle(top(vertices[c]), top(vertices[b]), top(vertices[a]), tint);
+    }
+    for (const ring of polygon) {
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i];
+        const b = ring[(i + 1) % ring.length];
+        tint.copy(color).multiplyScalar(0.85 + 0.22 * noise(...a));
+        target.triangle(base(a), top(a), top(b), tint);
+        target.triangle(base(a), top(b), base(b), tint);
+      }
+    }
+  }
+}
+
+export function buildTile(tile) {
+  const group = new THREE.Group();
+  group.add(ground(tile));
+  const roadBatch = batch();
+  roads(tile, roadBatch);
+  roadBatch.addTo(group);
+  const buildingBatch = batch();
+  buildings(tile, buildingBatch);
+  buildingBatch.addTo(group);
+  return group;
+}
+
+export function disposeTile(group) {
+  for (const child of group.children) child.geometry.dispose();
+  group.removeFromParent();
+}

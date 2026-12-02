@@ -1,0 +1,6 @@
+node_modules/
+dist/
+public/world/
+.data-cache/
+.venv/
+__pycache__/

@@ -1,0 +1,168 @@
+import * as THREE from 'three';
+import { Sedan } from './car.js';
+import { carRectangle, MPH } from './geo.js';
+import { Controls } from './input.js';
+import { World } from './world.js';
+import './style.css';
+
+const viewport = document.querySelector('#viewport');
+const status = document.querySelector('#status');
+const spawns = document.querySelector('#spawns');
+const controlsLine = document.querySelector('#controls');
+const hud = document.querySelector('#hud');
+const speed = document.querySelector('#speed');
+const limit = document.querySelector('#limit');
+const distances = [10.5, 12.2, 13.9, 15.8];
+const tick = 1 / 120;
+
+async function start() {
+  const scene = new THREE.Scene();
+  const air = new THREE.Color(0xa6a697);
+  scene.background = air;
+  scene.fog = new THREE.FogExp2(air, 0.00265);
+  scene.add(new THREE.HemisphereLight(0xf0e4c8, 0x757265, 1.9));
+  const sun = new THREE.DirectionalLight(0xffdfaf, 1.45);
+  sun.position.set(-95, 125, -50);
+  scene.add(sun);
+
+  const camera = new THREE.PerspectiveCamera(59, 1, 0.16, 2700);
+  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(0.85);
+  viewport.append(renderer.domElement);
+  const resize = () => {
+    const { clientWidth, clientHeight } = viewport;
+    camera.aspect = clientWidth / Math.max(1, clientHeight);
+    camera.updateProjectionMatrix();
+    renderer.setSize(clientWidth, clientHeight, false);
+  };
+  window.addEventListener('resize', resize);
+  resize();
+  camera.position.set(0, 4, -10);
+  renderer.render(scene, camera);
+
+  const base = new URL(import.meta.env.VITE_WORLD_URL || './world/', document.baseURI);
+  const world = await World.open(scene, base);
+  const sedan = new Sedan();
+  scene.add(sedan.root);
+  const desiredCamera = new THREE.Vector3();
+  const target = new THREE.Vector3();
+  const local = new THREE.Vector3();
+  let mode = 0;
+  let cameraCut = true;
+  let active = false;
+  let requested;
+  let accumulator = 0;
+  let previousTime = performance.now();
+  let gamepad = false;
+  const input = new Controls(() => {
+    mode = (mode + 1) % (distances.length + 1);
+    cameraCut = true;
+  });
+
+  for (const spawn of world.manifest.spawns) {
+    const button = document.createElement('button');
+    button.textContent = spawn.name;
+    button.addEventListener('click', () => {
+      button.blur();
+      requestSpawn(spawn);
+    });
+    spawn.button = button;
+    spawns.append(button);
+  }
+
+  function requestSpawn(spawn) {
+    requested = spawn;
+    active = false;
+    accumulator = 0;
+    hud.hidden = true;
+    status.hidden = false;
+    status.textContent = `Loading ${spawn.name}…`;
+    for (const entry of world.manifest.spawns) entry.button.setAttribute('aria-pressed', String(entry === spawn));
+    cameraCut = true;
+  }
+
+  function placeCar() {
+    const { x, z, name } = requested;
+    if (!world.tileAt(x, z)) return;
+    const road = world.roadAt(x, z, 0, 45);
+    const yaw = road?.heading ?? 0;
+    // Hudson Ave uses the requested coordinates exactly.
+    const startX = name === 'Hudson Ave' ? x : road?.x ?? x;
+    const startZ = name === 'Hudson Ave' ? z : road?.z ?? z;
+    if (!world.canFit(carRectangle(startX, startZ, yaw))) {
+      status.textContent = `Waiting for a clear spawn at ${requested.name}…`;
+      return;
+    }
+    sedan.reset(startX, startZ, yaw, world.roadAt(startX, startZ, yaw)?.limit ?? 25);
+    requested = undefined;
+    active = true;
+    status.hidden = true;
+    hud.hidden = false;
+  }
+
+  function updateCamera(dt) {
+    const { x, z, yaw } = sedan;
+    if (mode === distances.length) {
+      sedan.root.updateMatrixWorld(true);
+      camera.position.copy(sedan.root.localToWorld(local.set(0, 1.02, 1.40)));
+      camera.lookAt(sedan.root.localToWorld(local.set(0, 0.6, 37)));
+      sedan.root.visible = true;
+      return;
+    }
+    sedan.root.visible = true;
+    const distance = distances[mode];
+    const altitude = world.height(x, z);
+    const backX = x - Math.sin(yaw) * distance;
+    const backZ = z - Math.cos(yaw) * distance;
+    const ground = world.height(backX, backZ) ?? altitude;
+    desiredCamera.set(backX, Math.max(altitude + 2.85, ground + 1.35), backZ);
+    if (cameraCut) camera.position.copy(desiredCamera);
+    else camera.position.lerp(desiredCamera, 1 - Math.exp(-4.2 * dt));
+    target.set(x + Math.sin(yaw) * 3.5, altitude + 1.05, z + Math.cos(yaw) * 3.5);
+    camera.lookAt(target);
+    cameraCut = false;
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.07, (now - previousTime) / 1000);
+    previousTime = now;
+    const focus = requested ?? sedan;
+    world.stream(focus.x, focus.z);
+    if (requested) placeCar();
+    const state = input.read();
+    if (state.gamepad !== gamepad) {
+      gamepad = state.gamepad;
+      controlsLine.textContent = gamepad
+        ? 'Left stick · R2 throttle · L2 brake · Circle handbrake · Options / C camera'
+        : 'WASD / arrows · Space handbrake · C camera';
+    }
+    if (active) {
+      accumulator += dt;
+      while (accumulator >= tick) {
+        sedan.step(world, state, tick);
+        accumulator -= tick;
+      }
+      sedan.render(world);
+      updateCamera(dt);
+      speed.value = Math.floor(Math.hypot(sedan.vx, sedan.vz) / MPH + 0.001);
+      limit.value = Math.round(sedan.limit);
+    } else {
+      sedan.root.visible = false;
+      const height = world.height(focus.x, focus.z);
+      if (height !== undefined) {
+        camera.position.set(focus.x, height + 5, focus.z - 13);
+        camera.lookAt(focus.x, height + 1, focus.z);
+      }
+    }
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+
+  requestSpawn(world.manifest.spawns[0]);
+  requestAnimationFrame(frame);
+}
+
+start().catch(error => {
+  console.error(error);
+  status.textContent = 'Could not load STL Drive. A WebGL browser and a built world snapshot are required.';
+});

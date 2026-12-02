@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#24241f">
+    <title>GATEWAY</title>
+  </head>
+  <body>
+    <main id="game">
+      <div id="viewport" aria-label="Driving view"></div>
+      <header>
+        <h1>GATEWAY</h1>
+        <nav id="spawns" aria-label="Spawn locations"></nav>
+        <p id="controls">WASD / arrows · Space handbrake · C camera</p>
+      </header>
+      <div id="status" role="status">Loading world…</div>
+      <aside id="hud" aria-label="Speedometer" hidden>
+        <div class="speed"><output id="speed">0</output><span>MPH</span></div>
+        <div class="limit"><span>SPEED</span><span>LIMIT</span><output id="limit">25</output></div>
+      </aside>
+      <footer>
+        <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>
+        <a href="https://github.com/microsoft/GlobalMLBuildingFootprints">Microsoft footprints</a>
+        <a href="https://www.usgs.gov/3d-elevation-program">USGS 3DEP</a>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

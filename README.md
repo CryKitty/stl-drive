@@ -1,2 +1,39 @@
-# stl-drive
-A driveable 3D St. Louis built from OpenStreetMap data — the map is the world.
+# GATEWAY
+
+Drive a sedan through St. Louis County and St. Louis City, Missouri. The starting point is Hudson Ave in Rock Hill (38.6088, −90.3754).
+
+Use a DualSense in a browser that exposes its standard Gamepad mapping. Press a controller button to let the browser detect it. Steer with the left stick, accelerate with R2, brake/reverse with L2, and use Circle for the handbrake. With no standard gamepad connected, use WASD or arrows and Space. C cycles the four chase offsets (10.5, 12.2, 13.9, 15.8 m) and hood view.
+
+## Run locally
+
+Use Node 20.19+ or 22.12+ and Python 3.12. The first snapshot downloads the Missouri OSM extract and regional footprint and elevation files, so allow time and disk space.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -r data/requirements.txt
+python data/build_world.py
+npm ci
+npm run dev
+```
+
+Open the URL printed by Vite. `npm test` runs the geometry and vehicle checks. `npm run build` creates `dist/`, including the snapshot from `public/world/`. Serve that directory over HTTP(S). The application uses relative asset and tile URLs, including on a GitHub Pages repository subpath. The **Build playable snapshot** GitHub Actions workflow uploads the same directory as the `stl-drive-static` artifact. To serve that artifact locally, extract it and run `python -m http.server 3000 --directory path/to/extracted`.
+
+## Refresh the map
+
+Run `python data/build_world.py --cache .data-cache/2026-12-02 --out public/world`, replacing the date with a fresh cache directory for each refresh. A reused cache retains its source files. To update Microsoft data, pass `--microsoft-catalog URL` with the new catalog from the [GlobalML repository](https://github.com/microsoft/GlobalMLBuildingFootprints). Source URLs and SHA-256 digests are recorded in `public/world/sources.json`. Retain that manifest and the source cache to reproduce a snapshot with the same code and inputs.
+
+The builder writes the full snapshot to a versioned directory before switching `index.json` to it. When publishing incrementally, upload the new tile directory before the index, and retain older tile directories while clients may still be using them. The index can use a short cache lifetime, while versioned tile files can be cached longer.
+
+| Layer | Source and conversion |
+| --- | --- |
+| Boundary | US Census TIGER/Line 2025 county geography, GEOIDs 29189 and 29510. Coverage includes every 500 m cell that touches either jurisdiction. Terrain squares can extend past the boundary. |
+| Roads and land | Geofabrik's Missouri OpenStreetMap extract. Driveable road centerlines are clipped to the coverage boundary with their original tags. Land-use and water polygon rings color the ground mesh. |
+| Buildings | Full polygon rings, including holes, from OSM areas and multipolygons, plus Microsoft GlobalML level-9 shards. OSM footprints take precedence when they overlap a Microsoft polygon. Heights come from `height`, then `building:levels`, then a visual default when no estimate is available. |
+| Terrain | USGS 3DEP 1 arc-second elevation, reprojected to NAD83 / UTM zone 15N and sampled every 25 m. Neighboring cells share the same elevation vertices. |
+
+The index lists tile coordinates and spawn points. The client fetches tiles nearest the car first within 2.2 km (1.37 mi), with up to five downloads or decoded tiles waiting for construction. It builds Three.js ground, road and building meshes at runtime and disposes meshes outside 2.8 km (1.74 mi). Vehicle ground height is interpolated over the same terrain triangles used by the renderer. The sedan intersects actual building rings, including courtyard boundaries. Roads are draped on the DEM, so bridges are represented at terrain level and tunnels are omitted.
+
+The cap and HUD use the nearest road segment under the car. A numeric directional `maxspeed` takes precedence over the general tag. Explicit mph values stay in mph, while bare OSM values and explicit km/h values are converted from km/h. Defaults are 25 mph for neighborhood roads or off-road, 35–40 for arterials, 60 for trunks and 65 for motorways.
+
+Data attribution and licenses are linked in the game. OpenStreetMap and Microsoft GlobalML footprint data are available under the ODbL. USGS and Census data are public domain.
