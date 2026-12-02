@@ -86,10 +86,11 @@ class AerialBlockTest(unittest.TestCase):
 
                 sources = {}
                 with patch.object(pipeline, "fetch", fetch), patch.object(pipeline.time, "sleep"):
-                    images, skipped = pipeline.build_imagery([(0, 0), (1, 0), (2, 0)], cache, sources)
+                    images, skipped, delta = pipeline.build_imagery([(0, 0), (1, 0), (2, 0)], cache, sources)
 
             self.assertEqual(attempts, {unavailable: 4, available: 1})
             self.assertEqual(skipped, 1)
+            self.assertEqual(delta, 0)
             self.assertEqual(set(images), {(2, 0)})
             self.assertEqual(sources, {available: "fixture"})
             with Image.open(images[2, 0]) as image:

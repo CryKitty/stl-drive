@@ -11,6 +11,7 @@ import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -30,9 +31,16 @@ from shapely.geometry import box, shape
 from shapely.ops import transform
 from shapely.strtree import STRtree
 
+if __package__:
+    from . import surface
+else:
+    import surface
+
 SIZE = 500
 IMAGE_PIXELS = 512
 IMAGE_BLOCK = 6
+CORE_IMAGE_PIXELS = 1024
+CORE_IMAGE_BLOCK = 3
 IMAGERY = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage"
 STEP = 25
 SIDE = SIZE // STEP
@@ -191,11 +199,13 @@ def hudson_spawn(point, roads):
     return shapely.Point(x, z), math.atan2(sign * (b[0] - a[0]), sign * (b[1] - a[1]))
 
 
-def aerial_url(i, j):
+def aerial_url(i, j, block=None, resolution=None):
+    block = IMAGE_BLOCK if block is None else block
+    resolution = IMAGE_PIXELS if resolution is None else resolution
     left = ORIGIN[0] + i * SIZE
     top = ORIGIN[1] - j * SIZE
-    side = IMAGE_BLOCK * SIZE
-    pixels = IMAGE_BLOCK * IMAGE_PIXELS
+    side = block * SIZE
+    pixels = block * resolution
     return IMAGERY + "?" + urlencode({
         "bbox": f"{left},{top - side},{left + side},{top}",
         "bboxSR": 26915, "imageSR": 26915, "size": f"{pixels},{pixels}",
@@ -208,8 +218,8 @@ class AerialBlockError(Exception):
     """An aerial export could not be fetched or decoded after retries."""
 
 
-def imagery_block(i, j, keys, cache):
-    url = aerial_url(i, j)
+def imagery_block(i, j, keys, cache, block, resolution):
+    url = aerial_url(i, j, block, resolution)
     cache_key = hashlib.sha256(url.encode()).hexdigest()[:20]
     path = cache / f"naip-{cache_key}.png"
     hashes = {}
@@ -217,7 +227,7 @@ def imagery_block(i, j, keys, cache):
         try:
             fetch(url, path, hashes)
             with Image.open(path) as source:
-                pixels = IMAGE_BLOCK * IMAGE_PIXELS
+                pixels = block * resolution
                 if source.size != (pixels, pixels):
                     raise ValueError(f"unexpected image dimensions {source.size}")
                 image = source.convert("RGB")
@@ -232,35 +242,46 @@ def imagery_block(i, j, keys, cache):
             retry_after = cause.headers.get("Retry-After", "") if isinstance(cause, HTTPError) else ""
             time.sleep(int(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1))
 
+    delta = 0
     for x, z in keys:
-        left, top = (x - i) * IMAGE_PIXELS, (z - j) * IMAGE_PIXELS
-        tile = image.crop((left, top, left + IMAGE_PIXELS, top + IMAGE_PIXELS))
-        tile.save(cache / f"naip-{cache_key}-{x}_{z}.webp", quality=84, method=3)
-    return hashes, cache_key, keys
+        left, top = (x - i) * resolution, (z - j) * resolution
+        tile = image.crop((left, top, left + resolution, top + resolution))
+        target = cache / f"naip-{cache_key}-{x}_{z}.webp"
+        tile.save(target, quality=84, method=3)
+        if resolution > IMAGE_PIXELS:
+            baseline = BytesIO()
+            tile.resize((IMAGE_PIXELS, IMAGE_PIXELS), Image.Resampling.LANCZOS).save(baseline, format="WEBP", quality=84, method=3)
+            delta += target.stat().st_size - baseline.tell()
+    return hashes, cache_key, keys, delta
 
 
-def build_imagery(tiles, cache, sources):
+def build_imagery(tiles, cache, sources, high_resolution=()):
     blocks = defaultdict(list)
     for x, z in sorted(tiles):
-        blocks[x // IMAGE_BLOCK * IMAGE_BLOCK, z // IMAGE_BLOCK * IMAGE_BLOCK].append((x, z))
+        core = (x, z) in high_resolution
+        block, pixels = (CORE_IMAGE_BLOCK, CORE_IMAGE_PIXELS) if core else (IMAGE_BLOCK, IMAGE_PIXELS)
+        blocks[x // block * block, z // block * block, block, pixels].append((x, z))
     print(f"Fetching or restoring {len(blocks)} USGS aerial image blocks", flush=True)
     images = {}
     skipped = 0
+    core_delta = 0
     with ThreadPoolExecutor(max_workers=4) as executor:
-        jobs = [executor.submit(imagery_block, i, j, keys, cache) for (i, j), keys in blocks.items()]
+        jobs = [executor.submit(imagery_block, i, j, keys, cache, block, pixels)
+                for (i, j, block, pixels), keys in blocks.items()]
         for job in as_completed(jobs):
             try:
-                hashes, cache_key, keys = job.result()
+                hashes, cache_key, keys, delta = job.result()
             except AerialBlockError as error:
                 skipped += 1
                 print(f"Warning: {error}; affected tiles will use vertex-colored ground", file=sys.stderr, flush=True)
                 continue
+            core_delta += delta
             sources.update(hashes)
             for x, z in keys:
                 images[x, z] = cache / f"naip-{cache_key}-{x}_{z}.webp"
     if skipped:
         print(f"Warning: skipped {skipped} of {len(blocks)} aerial blocks", file=sys.stderr, flush=True)
-    return images, skipped
+    return images, skipped, core_delta
 
 
 class MapData(osmium.SimpleHandler):
@@ -291,7 +312,15 @@ class MapData(osmium.SimpleHandler):
 
     def node(self, node):
         name = node.tags.get("name")
-        if not name or not node.location.valid():
+        tree = node.tags.get("natural") == "tree"
+        if not (name or tree) or not node.location.valid():
+            return
+        if tree:
+            point = project(shapely.Point(node.location.lon, node.location.lat))
+            key = math.floor(point.x / SIZE), math.floor(point.y / SIZE)
+            if key in self.tiles and self.boundary.covers(point):
+                self.tiles[key].setdefault("osm_trees", []).append([round(point.x, 2), round(point.y, 2), 9, 2.7])
+        if not name:
             return
         style = place_style(node.tags)
         if style:
@@ -349,7 +378,7 @@ class MapData(osmium.SimpleHandler):
         for index, polygon in enumerate(polygons):
             if building:
                 self.buildings.append(polygon)
-                height = {k: tags[k] for k in ("height", "building:levels") if k in tags}
+                height = {k: tags[k] for k in ("height", "building:levels", "building", "building:material", "shop", "amenity") if k in tags}
                 self.add(f"o{area.id}:{index}", polygon, "buildings", ["osm", height, rings(polygon)])
             if zone:
                 for tile in tiles_for(polygon.bounds):
@@ -469,7 +498,12 @@ def main():
     parser.add_argument("--cache", type=Path, default=Path(".data-cache"))
     parser.add_argument("--out", type=Path, default=Path("public/world"))
     parser.add_argument("--microsoft-catalog", default=MICROSOFT)
+    parser.add_argument("--lidar-radius-km", type=float, default=surface.CORE_METERS / 1000,
+                        help="lidar search radius around Rock Hill (0 disables it)")
+    parser.add_argument("--lidar-directory", type=Path, help="use previously downloaded LAS/LAZ files")
     args = parser.parse_args()
+    if not math.isfinite(args.lidar_radius_km) or args.lidar_radius_km < 0:
+        parser.error("--lidar-radius-km must be finite and nonnegative")
     args.cache.mkdir(parents=True, exist_ok=True)
     sources = {}
     boundary = district(fetch(COUNTIES, args.cache / "counties.zip", sources))
@@ -488,19 +522,6 @@ def main():
         )
     if not world.buildings or not any(tile["roads"] for tile in tiles.values()):
         raise RuntimeError("OSM extract is missing roads or buildings in the coverage area")
-    microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
-    elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
-    images, skipped_aerial_blocks = build_imagery(tiles, args.cache, sources)
-    builder = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    provenance = {"builder": builder, "sha256": sources}
-    snapshot = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:16]
-    directory = args.out / snapshot
-    directory.mkdir(parents=True, exist_ok=True)
-    for (x, z), tile in tiles.items():
-        tile.pop("extent")
-        write_json(directory / f"{x}_{z}.json", tile)
-        if (x, z) in images:
-            shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
     spawns = []
     for name, lon, lat in SPAWNS:
         point = project(shapely.Point(lon, lat))
@@ -513,11 +534,52 @@ def main():
         if heading is not None:
             spawn["heading"] = heading
         spawns.append(spawn)
+    microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
+    elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
+    core = {key for key, tile in tiles.items() if world.primary_spawn.distance(tile["extent"].centroid) <= surface.CORE_METERS}
+    lidar_keys = {key for key, tile in tiles.items()
+                  if args.lidar_radius_km and world.primary_spawn.distance(tile["extent"]) <= args.lidar_radius_km * 1000}
+    rasters = {}
+    if lidar_keys:
+        if args.lidar_directory:
+            paths = sorted(path for path in args.lidar_directory.rglob("*") if path.suffix.lower() in (".las", ".laz"))
+            if not paths:
+                parser.error("--lidar-directory contains no LAS or LAZ files")
+            for path in paths:
+                with path.open("rb") as source:
+                    sources[f"local-lidar:{path.relative_to(args.lidar_directory)}"] = hashlib.file_digest(source, "sha256").hexdigest()
+        else:
+            left = ORIGIN[0] + min(i for i, _ in lidar_keys) * SIZE
+            right = ORIGIN[0] + (max(i for i, _ in lidar_keys) + 1) * SIZE
+            bottom = ORIGIN[1] - (max(j for _, j in lidar_keys) + 1) * SIZE
+            top = ORIGIN[1] - min(j for _, j in lidar_keys) * SIZE
+            inverse = Transformer.from_crs(CRS, "EPSG:4326", always_xy=True)
+            bounds = inverse.transform_bounds(left, bottom, right, top)
+            paths = surface.cached_products(bounds, args.cache, sources, fetch)
+        rasters = surface.read_surface(paths, lidar_keys, SIZE, ORIGIN, CRS)
+    lidar_tiles = len(rasters)
+    images, skipped_aerial_blocks, core_imagery_delta = build_imagery(tiles, args.cache, sources, core)
+    visual = surface.enrich_visuals(tiles, rasters, images, core, SIZE, STEP)
+    builder = hashlib.sha256(Path(__file__).read_bytes() + Path(surface.__file__).read_bytes()).hexdigest()
+    provenance = {"builder": builder, "sha256": sources, "lidar_radius_km": args.lidar_radius_km}
+    snapshot = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:16]
+    directory = args.out / snapshot
+    directory.mkdir(parents=True, exist_ok=True)
+    for (x, z), tile in tiles.items():
+        tile.pop("extent")
+        write_json(directory / f"{x}_{z}.json", tile)
+        if (x, z) in images:
+            shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
     write_json(args.out / "sources.json", {
         "snapshot": snapshot, **provenance,
         "skipped_osm_areas": world.skipped_osm_areas,
         "skipped_osm_ways": world.skipped_osm_ways,
         "skipped_aerial_blocks": skipped_aerial_blocks,
+        "lidar_tiles": lidar_tiles,
+        "core_imagery_pixels": CORE_IMAGE_PIXELS,
+        "core_imagery_tiles": len(core & images.keys()),
+        "core_imagery_delta_bytes": core_imagery_delta,
+        **visual,
         "tile_count": len(tiles),
         "tile_bytes": sum(path.stat().st_size for path in directory.iterdir() if path.suffix in (".json", ".webp")),
         "imagery_bytes": sum(path.stat().st_size for path in images.values()),
@@ -528,12 +590,18 @@ def main():
         "coverage": "St. Louis County and St. Louis City, Missouri (GEOIDs 29189, 29510)",
         "tiles": sorted(tiles), "spawns": spawns,
         "missingImagery": sorted(tiles.keys() - images.keys()),
+        "highResolutionImagery": sorted(core & images.keys()),
     })
     temporary.replace(args.out / "index.json")
     total = sum(path.stat().st_size for path in directory.iterdir()) + sum(
         (args.out / name).stat().st_size for name in ("index.json", "sources.json")
     )
     print(f"Snapshot payload: {total:,} bytes ({total / 2**20:.1f} MiB) across {len(tiles):,} tiles", flush=True)
+    count = visual["core_height_counts"]
+    measured = count.get("measured", 0)
+    coverage = measured / max(1, sum(count.values()))
+    print(f"Visual coverage: {measured:,}/{sum(count.values()):,} core roofs measured ({coverage:.1%}); "
+          f"{visual['trees']:,} trees; core imagery adds {core_imagery_delta:,} bytes over 512 px", flush=True)
     print(f"{snapshot}: {len(tiles)} tiles, {len(world.buildings)} OSM and {microsoft_count} Microsoft footprint polygons")
 
 

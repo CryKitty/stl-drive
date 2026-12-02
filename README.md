@@ -6,7 +6,7 @@ Use a DualSense in a browser that exposes its standard Gamepad mapping. Press a 
 
 ## Run locally
 
-Use Node 20.19+ or 22.12+ and Python 3.12. The first snapshot downloads the Missouri OSM extract and regional footprint, elevation, and aerial imagery files, so allow time and disk space.
+Use Node 20.19+ or 22.12+ and Python 3.12. The first snapshot downloads the Missouri OSM extract and regional footprint, elevation, lidar, and aerial imagery files, so allow time and disk space.
 
 ```sh
 python -m venv .venv
@@ -30,7 +30,8 @@ The builder writes the full snapshot to a versioned directory before switching `
 | Boundary | US Census TIGER/Line 2025 county geography, GEOIDs 29189 and 29510. Coverage includes every 500 m cell that touches either jurisdiction. Terrain squares can extend past the boundary. |
 | Roads and land | Geofabrik's Missouri OpenStreetMap extract. Driveable road centerlines are clipped to the coverage boundary with their original tags. Land-use and water polygon rings color the ground mesh. |
 | Buildings | Full polygon rings, including holes, from OSM areas and multipolygons, plus Microsoft GlobalML level-9 shards. OSM footprints take precedence when they overlap a Microsoft polygon. Heights come from `height`, then `building:levels`, then a visual default when no estimate is available. |
-| Aerial imagery | USGS / USDA National Map NAIP Plus natural-color orthophotography. The builder caches grid-aligned exports in NAD83 / UTM zone 15N and splits them into one 512 × 512 WebP per 500 m cell (0.977 m per output pixel). Native detail depends on the source photograph. |
+| Aerial imagery | USGS / USDA National Map NAIP Plus natural-color orthophotography. The builder caches grid-aligned UTM exports. Within 4.8 km of Rock Hill it writes 1,024 × 1,024 WebP tiles (0.488 m per output pixel). Elsewhere it keeps 512 × 512 (0.977 m/px). Native detail depends on the source photograph. |
+| Building surfaces and canopy | The National Map's USGS 3DEP LAS/LAZ products. First returns build a 1 m surface. Roof heights use the 90th percentile of returns minus the existing DEM inside each footprint. Sparse or ground-dominated samples fall back to source heights or the 5.8 m default. Canopies come from elevated vegetation and unclassified returns outside buffered buildings and roads. Named and unnamed OSM tree nodes supply locations where lidar is unavailable. |
 | Place names | OSM named nodes and areas, including parks, water, quarries, schools, churches, major stores, and other mapped POIs. |
 | Terrain | USGS 3DEP 1 arc-second elevation, reprojected to NAD83 / UTM zone 15N and sampled every 25 m. Neighboring cells share the same elevation vertices. |
 
@@ -41,3 +42,12 @@ The cap and HUD use the nearest road segment under the car. A numeric directiona
 Data attribution and licenses are linked in the game. OpenStreetMap and Microsoft GlobalML footprint data are available under the ODbL. USGS and Census data are public domain.
 
 Map services and data available from U.S. Geological Survey, National Geospatial Program.
+
+
+## Hudson visual review
+
+The default lidar search covers the Rock Hill core. The catalog responses and LAS/LAZ downloads live in the same source cache as the other map inputs. Keep that cache on refresh if you want the same imagery and surveyed returns, or pass `--lidar-directory PATH` to use a directory of existing USGS point-cloud files. Use `--lidar-radius-km` to extend the lidar search or set it to zero for an imagery-only build. The lidar layer changes visual roof peaks and adds instanced trees. Driveable height still uses the original DEM.
+
+`sources.json` records unique measured, tagged, and default building counts for the full snapshot and core, tree count, and the imagery byte increase for the high-resolution core versus downsampling those same exports to 512 px. For a before/after acceptance check, use Hudson Ave at the same chase-camera setting in both builds. Compare house height and brick facades, roof slopes and colors, and tree canopy along the first drive toward Manchester Road.
+
+Run `python -m unittest discover -s test -p 'test_*.py'` in the Python environment for the pipeline tests.

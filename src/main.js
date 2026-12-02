@@ -18,11 +18,11 @@ const tick = 1 / 120;
 
 async function start() {
   const scene = new THREE.Scene();
-  const air = new THREE.Color(0xa6a697);
+  const air = new THREE.Color(0xa9b3b2);
   scene.background = air;
-  scene.fog = new THREE.FogExp2(air, 0.00265);
-  scene.add(new THREE.HemisphereLight(0xf0e4c8, 0x757265, 1.9));
-  const sun = new THREE.DirectionalLight(0xffdfaf, 1.45);
+  scene.fog = new THREE.FogExp2(air, 0.00175);
+  scene.add(new THREE.HemisphereLight(0xe9edf0, 0x827867, 1.64));
+  const sun = new THREE.DirectionalLight(0xffebcd, 1.36);
   sun.position.set(-95, 125, -50);
   scene.add(sun);
 
