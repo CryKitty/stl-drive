@@ -7,8 +7,12 @@ import json
 import math
 import shutil
 import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -16,24 +20,29 @@ import osmium
 import pyogrio
 import rasterio
 import shapely
+from PIL import Image
 from pyproj import Transformer
 from pyproj.exceptions import ProjError
 from rasterio.warp import Resampling, reproject
 from shapely.errors import GEOSException
 from shapely.geometry import box, shape
-from shapely.ops import transform
+from shapely.ops import nearest_points, transform
 from shapely.strtree import STRtree
 
 SIZE = 500
+IMAGE_PIXELS = 512
+IMAGE_BLOCK = 6
+IMAGERY = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage"
 STEP = 25
 SIDE = SIZE // STEP
 CRS = "EPSG:26915"
 PROJECT = Transformer.from_crs("EPSG:4326", CRS, always_xy=True)
 SPAWNS = [
-    ("Hudson Ave", -90.3754, 38.6088),
+    ("Hudson Ave", -90.3720, 38.6087),
     ("Downtown", -90.1929, 38.6272),
 ]
-ORIGIN = tuple(round(v) for v in PROJECT.transform(*SPAWNS[0][1:]))
+# Preserve the tile grid when spawn locations change.
+ORIGIN = tuple(round(v) for v in PROJECT.transform(-90.3754, 38.6088))
 OSM = "https://download.geofabrik.de/north-america/us/missouri-latest.osm.pbf"
 COUNTIES = "https://www2.census.gov/geo/tiger/TIGER2025/COUNTY/tl_2025_us_county.zip"
 MICROSOFT = "https://bfppub.blob.core.windows.net/%24web/2026-11-12/dataset-links.csv"
@@ -114,6 +123,100 @@ def extent(key):
     return box(x * SIZE, z * SIZE, (x + 1) * SIZE, (z + 1) * SIZE)
 
 
+def place_style(tags):
+    if tags.get("landuse") == "quarry":
+        return "quarry", True
+    if tags.get("natural") in ("water", "bay", "wetland") or tags.get("waterway") == "riverbank":
+        return "water", True
+    if tags.get("leisure") in ("park", "nature_reserve", "garden", "stadium", "golf_course"):
+        return "park", True
+    if tags.get("amenity") in ("school", "college", "university"):
+        return "school", True
+    if tags.get("amenity") == "place_of_worship":
+        return "church", True
+    if tags.get("shop") in ("supermarket", "department_store", "mall", "wholesale"):
+        return "store", True
+    if any(tags.get(key) for key in ("amenity", "shop", "tourism", "historic", "leisure")):
+        return "poi", tags.get("tourism") in ("attraction", "museum", "zoo") or tags.get("historic") == "monument"
+    return None
+
+
+def hudson_spawn(point, roads):
+    street = shapely.line_merge(shapely.union_all(roads["hudson"]))
+    lines = list(parts(street, "LineString"))
+    if not lines or not roads["manchester"]:
+        raise RuntimeError("Cannot locate Hudson Avenue and Manchester Road for the primary spawn")
+    line = min(lines, key=point.distance)
+    manchester = shapely.union_all(roads["manchester"])
+    offset = line.project(point)
+    spawn = line.interpolate(offset)
+    toward, _ = nearest_points(line, manchester)
+    sign = 1 if line.project(toward) >= offset else -1
+    before = line.interpolate(max(0, offset - 0.5))
+    after = line.interpolate(min(line.length, offset + 0.5))
+    return spawn, math.atan2(sign * (after.x - before.x), sign * (after.y - before.y))
+
+
+def aerial_url(i, j):
+    left = ORIGIN[0] + i * SIZE
+    top = ORIGIN[1] - j * SIZE
+    side = IMAGE_BLOCK * SIZE
+    pixels = IMAGE_BLOCK * IMAGE_PIXELS
+    return IMAGERY + "?" + urlencode({
+        "bbox": f"{left},{top - side},{left + side},{top}",
+        "bboxSR": 26915, "imageSR": 26915, "size": f"{pixels},{pixels}",
+        "format": "png", "renderingRule": '{"rasterFunction":"NaturalColor"}',
+        "interpolation": "RSP_BilinearInterpolation", "f": "image",
+    })
+
+
+def imagery_block(i, j, keys, cache):
+    url = aerial_url(i, j)
+    cache_key = hashlib.sha256(url.encode()).hexdigest()[:20]
+    path = cache / f"naip-{cache_key}.png"
+    hashes = {}
+    for attempt in range(4):
+        try:
+            fetch(url, path, hashes)
+            with Image.open(path) as source:
+                pixels = IMAGE_BLOCK * IMAGE_PIXELS
+                if source.size != (pixels, pixels):
+                    raise ValueError(f"unexpected image dimensions {source.size}")
+                image = source.convert("RGB")
+                if not image.getbbox():
+                    raise ValueError("empty aerial image")
+            break
+        except (OSError, RuntimeError, ValueError) as error:
+            path.unlink(missing_ok=True)
+            if attempt == 3:
+                raise RuntimeError(f"Could not cache aerial imagery for block {i},{j}: {error}") from error
+            cause = error.__cause__
+            retry_after = cause.headers.get("Retry-After", "") if isinstance(cause, HTTPError) else ""
+            time.sleep(int(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1))
+
+    for x, z in keys:
+        left, top = (x - i) * IMAGE_PIXELS, (z - j) * IMAGE_PIXELS
+        tile = image.crop((left, top, left + IMAGE_PIXELS, top + IMAGE_PIXELS))
+        tile.save(cache / f"naip-{cache_key}-{x}_{z}.webp", quality=84, method=3)
+    return hashes, cache_key, keys
+
+
+def build_imagery(tiles, cache, sources):
+    blocks = defaultdict(list)
+    for x, z in sorted(tiles):
+        blocks[x // IMAGE_BLOCK * IMAGE_BLOCK, z // IMAGE_BLOCK * IMAGE_BLOCK].append((x, z))
+    print(f"Fetching or restoring {len(blocks)} USGS aerial image blocks", flush=True)
+    images = {}
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        jobs = [executor.submit(imagery_block, i, j, keys, cache) for (i, j), keys in blocks.items()]
+        for job in jobs:
+            hashes, cache_key, keys = job.result()
+            sources.update(hashes)
+            for x, z in keys:
+                images[x, z] = cache / f"naip-{cache_key}-{x}_{z}.webp"
+    return images
+
+
 class MapData(osmium.SimpleHandler):
     def __init__(self, boundary, tiles):
         super().__init__()
@@ -121,6 +224,8 @@ class MapData(osmium.SimpleHandler):
         shapely.prepare(boundary)
         self.tiles = tiles
         self.buildings = []
+        self.spawn_roads = defaultdict(list)
+        self.primary_spawn = project(shapely.Point(*SPAWNS[0][1:]))
         self.skipped_osm_areas = 0
         self.skipped_osm_ways = 0
         self.wkb = osmium.geom.WKBFactory()
@@ -129,6 +234,23 @@ class MapData(osmium.SimpleHandler):
         for tile in tiles_for(geometry.bounds, margin):
             if tile in self.tiles and geometry.intersects(self.tiles[tile]["extent"].buffer(margin, cap_style="square", join_style="mitre")):
                 self.tiles[tile][layer].append([key, *record])
+
+    def add_place(self, identifier, name, style, point):
+        key = math.floor(point.x / SIZE), math.floor(point.y / SIZE)
+        if key in self.tiles and self.boundary.covers(point):
+            kind, large = style
+            self.tiles[key]["places"].append([
+                identifier, name, kind, large, round(point.x, 2), round(point.y, 2),
+            ])
+
+    def node(self, node):
+        name = node.tags.get("name")
+        if not name or not node.location.valid():
+            return
+        style = place_style(node.tags)
+        if style:
+            point = project(shapely.Point(node.location.lon, node.location.lat))
+            self.add_place(f"n{node.id}", name, style, point)
 
     def way(self, way):
         kind = way.tags.get("highway")
@@ -150,6 +272,11 @@ class MapData(osmium.SimpleHandler):
                 if geometry.project(shapely.Point(line.coords[0])) > geometry.project(shapely.Point(line.coords[-1])):
                     line = line.reverse()
                 self.add(f"r{way.id}:{index}", line, "roads", [kind, tags, points(line)], 26)
+                street = tags.get("name", "").lower().replace(".", "")
+                if street in ("hudson avenue", "hudson ave") and line.distance(self.primary_spawn) < 2000:
+                    self.spawn_roads["hudson"].append(line)
+                if street in ("manchester road", "manchester rd") and line.distance(self.primary_spawn) < 2500:
+                    self.spawn_roads["manchester"].append(line)
 
     def area(self, area):
         tags = area.tags
@@ -160,7 +287,9 @@ class MapData(osmium.SimpleHandler):
             else 1 if tags.get("leisure") in ("park", "pitch", "golf_course") or tags.get("landuse") in ("grass", "meadow", "recreation_ground")
             else 0
         )
-        if not building and not zone:
+        name = tags.get("name")
+        style = place_style(tags) if name else None
+        if not building and not zone and not style:
             return
         try:
             geometry = project(shapely.from_wkb(self.wkb.create_multipolygon(area)))
@@ -170,7 +299,10 @@ class MapData(osmium.SimpleHandler):
         except (osmium.InvalidLocationError, RuntimeError, GEOSException, ProjError):
             self.skipped_osm_areas += 1
             return
-        for index, polygon in enumerate(parts(geometry, "Polygon")):
+        polygons = list(parts(geometry, "Polygon"))
+        if style and polygons:
+            self.add_place(f"a{area.id}", name, style, max(polygons, key=lambda polygon: polygon.area).representative_point())
+        for index, polygon in enumerate(polygons):
             if building:
                 self.buildings.append(polygon)
                 height = {k: tags[k] for k in ("height", "building:levels") if k in tags}
@@ -298,7 +430,7 @@ def main():
     sources = {}
     boundary = district(fetch(COUNTIES, args.cache / "counties.zip", sources))
     tiles = {
-        key: {"extent": extent(key), "roads": [], "buildings": [], "land": []}
+        key: {"extent": extent(key), "roads": [], "buildings": [], "land": [], "places": []}
         for key in tiles_for(boundary.bounds) if boundary.intersects(extent(key))
     }
     world = MapData(boundary, tiles)
@@ -314,6 +446,7 @@ def main():
         raise RuntimeError("OSM extract is missing roads or buildings in the coverage area")
     microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
     elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
+    images = build_imagery(tiles, args.cache, sources)
     builder = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     provenance = {"builder": builder, "sha256": sources}
     snapshot = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:16]
@@ -322,24 +455,38 @@ def main():
     for (x, z), tile in tiles.items():
         tile.pop("extent")
         write_json(directory / f"{x}_{z}.json", tile)
+        shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
     spawns = []
     for name, lon, lat in SPAWNS:
         point = project(shapely.Point(lon, lat))
+        heading = None
+        if name == "Hudson Ave":
+            point, heading = hudson_spawn(point, world.spawn_roads)
         if (math.floor(point.x / SIZE), math.floor(point.y / SIZE)) not in tiles:
             raise RuntimeError(f"Missing spawn tile for {name}")
-        spawns.append({"name": name, "x": point.x, "z": point.y})
+        spawn = {"name": name, "x": point.x, "z": point.y}
+        if heading is not None:
+            spawn["heading"] = heading
+        spawns.append(spawn)
     write_json(args.out / "sources.json", {
         "snapshot": snapshot, **provenance,
         "skipped_osm_areas": world.skipped_osm_areas,
         "skipped_osm_ways": world.skipped_osm_ways,
+        "tile_count": len(tiles),
+        "tile_bytes": sum(path.stat().st_size for path in directory.iterdir() if path.suffix in (".json", ".webp")),
+        "imagery_bytes": sum(path.stat().st_size for path in images.values()),
     })
     temporary = args.out / "index.json.tmp"
     write_json(temporary, {
-        "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP,
+        "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP, "imagery": "webp", "imageryPixels": IMAGE_PIXELS,
         "coverage": "St. Louis County and St. Louis City, Missouri (GEOIDs 29189, 29510)",
         "tiles": sorted(tiles), "spawns": spawns,
     })
     temporary.replace(args.out / "index.json")
+    total = sum(path.stat().st_size for path in directory.iterdir()) + sum(
+        (args.out / name).stat().st_size for name in ("index.json", "sources.json")
+    )
+    print(f"Snapshot payload: {total:,} bytes ({total / 2**20:.1f} MiB) across {len(tiles):,} tiles", flush=True)
     print(f"{snapshot}: {len(tiles)} tiles, {len(world.buildings)} OSM and {microsoft_count} Microsoft footprint polygons")
 
 

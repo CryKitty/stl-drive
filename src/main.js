@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Sedan } from './car.js';
-import { carRectangle, MPH } from './geo.js';
+import { carRectangle } from './geo.js';
+import { DrivingDisplay } from './hud.js';
 import { Controls } from './input.js';
 import { World } from './world.js';
 import './style.css';
@@ -9,9 +10,9 @@ const viewport = document.querySelector('#viewport');
 const status = document.querySelector('#status');
 const spawns = document.querySelector('#spawns');
 const controlsLine = document.querySelector('#controls');
-const hud = document.querySelector('#hud');
-const speed = document.querySelector('#speed');
-const limit = document.querySelector('#limit');
+const menu = document.querySelector('#location-menu');
+const credits = document.querySelector('#credits');
+const display = new DrivingDisplay();
 const distances = [10.5, 12.2, 13.9, 15.8];
 const tick = 1 / 120;
 
@@ -54,6 +55,19 @@ async function start() {
   let accumulator = 0;
   let previousTime = performance.now();
   let gamepad = false;
+  let dismissMenu = Infinity;
+
+  function showMenu(show) {
+    dismissMenu = Infinity;
+    menu.hidden = !show;
+    credits.hidden = !show;
+    display.street.setAttribute('aria-expanded', String(show));
+  }
+
+  display.street.addEventListener('click', () => showMenu(menu.hidden));
+  window.addEventListener('keydown', event => {
+    if (event.code === 'Escape' && !event.repeat) showMenu(menu.hidden);
+  });
   const input = new Controls(() => {
     mode = (mode + 1) % (distances.length + 1);
     cameraCut = true;
@@ -74,7 +88,9 @@ async function start() {
     requested = spawn;
     active = false;
     accumulator = 0;
-    hud.hidden = true;
+    display.root.hidden = true;
+    display.reset();
+    showMenu(true);
     status.hidden = false;
     status.textContent = `Loading ${spawn.name}…`;
     for (const entry of world.manifest.spawns) entry.button.setAttribute('aria-pressed', String(entry === spawn));
@@ -82,13 +98,12 @@ async function start() {
   }
 
   function placeCar() {
-    const { x, z, name } = requested;
+    const { x, z, heading } = requested;
     if (!world.tileAt(x, z)) return;
     const road = world.roadAt(x, z, 0, 45);
-    const yaw = road?.heading ?? 0;
-    // Hudson Ave uses the requested coordinates exactly.
-    const startX = name === 'Hudson Ave' ? x : road?.x ?? x;
-    const startZ = name === 'Hudson Ave' ? z : road?.z ?? z;
+    const yaw = heading ?? road?.heading ?? 0;
+    const startX = heading === undefined ? road?.x ?? x : x;
+    const startZ = heading === undefined ? road?.z ?? z : z;
     if (!world.canFit(carRectangle(startX, startZ, yaw))) {
       status.textContent = `Waiting for a clear spawn at ${requested.name}…`;
       return;
@@ -97,7 +112,8 @@ async function start() {
     requested = undefined;
     active = true;
     status.hidden = true;
-    hud.hidden = false;
+    display.root.hidden = false;
+    dismissMenu = performance.now() + 5400;
   }
 
   function updateCamera(dt) {
@@ -144,8 +160,8 @@ async function start() {
       }
       sedan.render(world);
       updateCamera(dt);
-      speed.value = Math.floor(Math.hypot(sedan.vx, sedan.vz) / MPH + 0.001);
-      limit.value = Math.round(sedan.limit);
+      if (now >= dismissMenu || (Number.isFinite(dismissMenu) && state.throttle > 0)) showMenu(false);
+      display.draw(now, world, sedan, camera, viewport);
     } else {
       sedan.root.visible = false;
       const height = world.height(focus.x, focus.z);

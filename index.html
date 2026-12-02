@@ -9,19 +9,26 @@
   <body>
     <main id="game">
       <div id="viewport" aria-label="Driving view"></div>
-      <header>
+      <div id="world-labels" aria-hidden="true"></div>
+      <header id="location-menu">
         <h1>GATEWAY</h1>
         <nav id="spawns" aria-label="Spawn locations"></nav>
         <p id="controls">WASD / arrows · Space handbrake · C camera</p>
       </header>
       <div id="status" role="status">Loading world…</div>
-      <aside id="hud" aria-label="Speedometer" hidden>
-        <div class="speed"><output id="speed">0</output><span>MPH</span></div>
-        <div class="limit"><span>SPEED</span><span>LIMIT</span><output id="limit">25</output></div>
+      <aside id="hud" aria-label="Navigation and speed" hidden>
+        <div class="cluster">
+          <canvas id="minimap" width="320" height="320" aria-label="Heading-up aerial map"></canvas>
+          <div class="speed"><output id="speed" aria-label="Speed in miles per hour">0</output><span>MPH</span></div>
+          <div class="limit"><span>SPEED LIMIT</span><output id="limit" aria-label="Speed limit in miles per hour">25</output></div>
+        </div>
+        <button id="street" type="button" aria-controls="location-menu" aria-label="Current street and location menu">Off named roads</button>
+        <a href="https://www.openstreetmap.org/copyright" class="map-credit">© OpenStreetMap contributors</a>
       </aside>
-      <footer>
+      <footer id="credits">
         <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>
         <a href="https://github.com/microsoft/GlobalMLBuildingFootprints">Microsoft footprints</a>
+        <a href="https://www.usgs.gov/national-map-supporting-themes">USGS / USDA National Map imagery</a>
         <a href="https://www.usgs.gov/3d-elevation-program">USGS 3DEP</a>
       </footer>
     </main>

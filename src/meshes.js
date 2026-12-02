@@ -42,6 +42,7 @@ function ground(tile) {
   const positions = [];
   const colors = [];
   const indices = [];
+  const uv = [];
   const tint = new THREE.Color();
   for (let j = 0; j <= cells; j++) {
     for (let i = 0; i <= cells; i++) {
@@ -49,6 +50,7 @@ function ground(tile) {
       const z = tile.z + j * step;
       const index = j * (cells + 1) + i;
       positions.push(x, heights[index] / 100, z);
+      uv.push(i / cells, j / cells);
       const probeX = Math.min(tile.x + size - 0.01, Math.max(tile.x + 0.01, x));
       const probeZ = Math.min(tile.z + size - 0.01, Math.max(tile.z + 0.01, z));
       const zone = zones.find(zone => overlaps(zone.bounds, [probeX, probeZ, probeX, probeZ])
@@ -63,6 +65,7 @@ function ground(tile) {
   }
   const terrain = mesh(positions, colors);
   terrain.geometry.setIndex(indices);
+  terrain.geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
   terrain.geometry.computeVertexNormals();
   return terrain;
 }
@@ -200,10 +203,12 @@ function buildings(tile, target) {
 
 export function buildTile(tile) {
   const group = new THREE.Group();
-  group.add(ground(tile));
+  tile.ground = ground(tile);
+  group.add(tile.ground);
   const roadBatch = batch();
   roads(tile, roadBatch);
   roadBatch.addTo(group);
+  tile.roadMesh = group.children[1];
   const buildingBatch = batch();
   buildings(tile, buildingBatch);
   buildingBatch.addTo(group);
@@ -213,4 +218,25 @@ export function buildTile(tile) {
 export function disposeTile(group) {
   for (const child of group.children) child.geometry.dispose();
   group.removeFromParent();
+}
+
+const translucentRoad = new THREE.MeshLambertMaterial({
+  vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.29, depthWrite: false,
+});
+
+export function applyImagery(tile, image) {
+  const texture = new THREE.Texture(image);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+  texture.needsUpdate = true;
+  tile.ground.material = new THREE.MeshBasicMaterial({ map: texture, color: 0xe6e1d4 });
+  if (tile.roadMesh) tile.roadMesh.material = translucentRoad;
+  tile.image = image;
+}
+
+export function disposeImagery(tile) {
+  if (!tile.image) return;
+  tile.ground.material.map.dispose();
+  tile.ground.material.dispose();
+  tile.image.close();
 }

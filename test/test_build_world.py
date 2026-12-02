@@ -40,3 +40,22 @@ class MalformedOsmGeometryTest(unittest.TestCase):
 
         self.assertEqual(self.handler.skipped_osm_ways, 1)
         self.assertEqual([record[0] for record in self.tile["roads"]], ["r2:0"])
+
+
+class HudsonSpawnTest(unittest.TestCase):
+    def test_snaps_to_connected_hudson_segments_and_faces_manchester(self):
+        from math import cos
+        from shapely.geometry import Point
+        from data.build_world import hudson_spawn
+
+        roads = {
+            "hudson": [
+                LineString([(0, 50), (0, 0)]),
+                LineString([(0, -50), (0, 0)]),
+                LineString([(90, -50), (90, 50)]),
+            ],
+            "manchester": [LineString([(-40, -50), (40, -50)])],
+        }
+        point, heading = hudson_spawn(Point(8, 25), roads)
+        self.assertEqual(point, Point(0, 25))
+        self.assertAlmostEqual(cos(heading), -1)
