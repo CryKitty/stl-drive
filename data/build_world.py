@@ -3,6 +3,7 @@ import argparse
 import csv
 import gzip
 import hashlib
+import heapq
 import json
 import math
 import shutil
@@ -26,7 +27,7 @@ from pyproj.exceptions import ProjError
 from rasterio.warp import Resampling, reproject
 from shapely.errors import GEOSException
 from shapely.geometry import box, shape
-from shapely.ops import nearest_points, transform
+from shapely.ops import transform
 from shapely.strtree import STRtree
 
 SIZE = 500
@@ -142,19 +143,52 @@ def place_style(tags):
 
 
 def hudson_spawn(point, roads):
-    street = shapely.line_merge(shapely.union_all(roads["hudson"]))
-    lines = list(parts(street, "LineString"))
-    if not lines or not roads["manchester"]:
+    graph = defaultdict(list)
+    destinations = set()
+    closest = None
+    for name, line in roads:
+        vertices = [tuple(vertex) for vertex in points(line)]
+        if name in ("manchester road", "manchester rd"):
+            destinations.update(vertices)
+        on_hudson = name in ("hudson avenue", "hudson ave")
+        for a, b in zip(vertices, vertices[1:]):
+            length = math.dist(a, b)
+            if length < 0.01:
+                continue
+            graph[a].append((b, length))
+            graph[b].append((a, length))
+            if on_hudson:
+                fraction = ((point.x - a[0]) * (b[0] - a[0]) + (point.y - a[1]) * (b[1] - a[1])) / length**2
+                offset = min(1, max(0, fraction))
+                x = a[0] + (b[0] - a[0]) * offset
+                z = a[1] + (b[1] - a[1]) * offset
+                distance = math.hypot(point.x - x, point.y - z)
+                if closest is None or distance < closest[0]:
+                    closest = distance, x, z, a, b, offset * length, (1 - offset) * length
+
+    if closest is None or not destinations:
         raise RuntimeError("Cannot locate Hudson Avenue and Manchester Road for the primary spawn")
-    line = min(lines, key=point.distance)
-    manchester = shapely.union_all(roads["manchester"])
-    offset = line.project(point)
-    spawn = line.interpolate(offset)
-    toward, _ = nearest_points(line, manchester)
-    sign = 1 if line.project(toward) >= offset else -1
-    before = line.interpolate(max(0, offset - 0.5))
-    after = line.interpolate(min(line.length, offset + 0.5))
-    return spawn, math.atan2(sign * (after.x - before.x), sign * (after.y - before.y))
+
+    # Hudson and Manchester can run parallel. Route through shared OSM road
+    # vertices so whichever end is geometrically closer does not decide the heading.
+    _, x, z, a, b, to_a, to_b = closest
+    costs = {vertex: 0 for vertex in destinations}
+    queue = [(0, vertex) for vertex in sorted(destinations)]
+    heapq.heapify(queue)
+    while queue:
+        cost, vertex = heapq.heappop(queue)
+        if cost != costs[vertex]:
+            continue
+        for neighbor, length in graph[vertex]:
+            attempt = cost + length
+            if attempt < costs.get(neighbor, math.inf):
+                costs[neighbor] = attempt
+                heapq.heappush(queue, (attempt, neighbor))
+
+    if a not in costs and b not in costs:
+        raise RuntimeError("No driveable route from the Hudson Avenue spawn to Manchester Road")
+    sign = 1 if to_b + costs.get(b, math.inf) <= to_a + costs.get(a, math.inf) else -1
+    return shapely.Point(x, z), math.atan2(sign * (b[0] - a[0]), sign * (b[1] - a[1]))
 
 
 def aerial_url(i, j):
@@ -224,7 +258,7 @@ class MapData(osmium.SimpleHandler):
         shapely.prepare(boundary)
         self.tiles = tiles
         self.buildings = []
-        self.spawn_roads = defaultdict(list)
+        self.spawn_roads = []
         self.primary_spawn = project(shapely.Point(*SPAWNS[0][1:]))
         self.skipped_osm_areas = 0
         self.skipped_osm_ways = 0
@@ -272,11 +306,9 @@ class MapData(osmium.SimpleHandler):
                 if geometry.project(shapely.Point(line.coords[0])) > geometry.project(shapely.Point(line.coords[-1])):
                     line = line.reverse()
                 self.add(f"r{way.id}:{index}", line, "roads", [kind, tags, points(line)], 26)
-                street = tags.get("name", "").lower().replace(".", "")
-                if street in ("hudson avenue", "hudson ave") and line.distance(self.primary_spawn) < 2000:
-                    self.spawn_roads["hudson"].append(line)
-                if street in ("manchester road", "manchester rd") and line.distance(self.primary_spawn) < 2500:
-                    self.spawn_roads["manchester"].append(line)
+                if line.distance(self.primary_spawn) < 3000 and way.tags.get("access") not in ("no", "private"):
+                    street = tags.get("name", "").lower().replace(".", "")
+                    self.spawn_roads.append((street, line))
 
     def area(self, area):
         tags = area.tags

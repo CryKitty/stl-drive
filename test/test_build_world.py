@@ -1,10 +1,11 @@
 import unittest
+from math import cos
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, Point, box
 
-from data.build_world import MapData, extent, project
+from data.build_world import MapData, extent, hudson_spawn, project
 
 
 class MalformedOsmGeometryTest(unittest.TestCase):
@@ -43,19 +44,14 @@ class MalformedOsmGeometryTest(unittest.TestCase):
 
 
 class HudsonSpawnTest(unittest.TestCase):
-    def test_snaps_to_connected_hudson_segments_and_faces_manchester(self):
-        from math import cos
-        from shapely.geometry import Point
-        from data.build_world import hudson_spawn
-
-        roads = {
-            "hudson": [
-                LineString([(0, 50), (0, 0)]),
-                LineString([(0, -50), (0, 0)]),
-                LineString([(90, -50), (90, 50)]),
-            ],
-            "manchester": [LineString([(-40, -50), (40, -50)])],
-        }
+    def test_parallel_roads_require_a_driveable_connection_to_choose_heading(self):
+        roads = [
+            ("hudson avenue", LineString([(0, 50), (0, 0)])),
+            ("hudson avenue", LineString([(0, -50), (0, 0)])),
+            ("hudson avenue", LineString([(90, -50), (90, 50)])),
+            ("connector", LineString([(0, -50), (30, -50)])),
+            ("manchester road", LineString([(30, -50), (30, 25), (30, 50)])),
+        ]
         point, heading = hudson_spawn(Point(8, 25), roads)
         self.assertEqual(point, Point(0, 25))
         self.assertAlmostEqual(cos(heading), -1)
