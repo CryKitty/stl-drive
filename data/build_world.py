@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import shutil
+import sys
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -16,7 +17,9 @@ import pyogrio
 import rasterio
 import shapely
 from pyproj import Transformer
+from pyproj.exceptions import ProjError
 from rasterio.warp import Resampling, reproject
+from shapely.errors import GEOSException
 from shapely.geometry import box, shape
 from shapely.ops import transform
 from shapely.strtree import STRtree
@@ -118,6 +121,8 @@ class MapData(osmium.SimpleHandler):
         shapely.prepare(boundary)
         self.tiles = tiles
         self.buildings = []
+        self.skipped_osm_areas = 0
+        self.skipped_osm_ways = 0
         self.wkb = osmium.geom.WKBFactory()
 
     def add(self, key, geometry, layer, record, margin=0):
@@ -131,7 +136,8 @@ class MapData(osmium.SimpleHandler):
             return
         try:
             geometry = project(shapely.from_wkb(self.wkb.create_linestring(way)))
-        except osmium.InvalidLocationError:
+        except (osmium.InvalidLocationError, RuntimeError, GEOSException, ProjError):
+            self.skipped_osm_ways += 1
             return
         if not self.boundary.intersects(geometry):
             return
@@ -158,11 +164,13 @@ class MapData(osmium.SimpleHandler):
             return
         try:
             geometry = project(shapely.from_wkb(self.wkb.create_multipolygon(area)))
-        except osmium.InvalidLocationError:
+            if not self.boundary.intersects(geometry):
+                return
+            geometry = shapely.make_valid(geometry)
+        except (osmium.InvalidLocationError, RuntimeError, GEOSException, ProjError):
+            self.skipped_osm_areas += 1
             return
-        if not self.boundary.intersects(geometry):
-            return
-        for index, polygon in enumerate(parts(shapely.make_valid(geometry), "Polygon")):
+        for index, polygon in enumerate(parts(geometry, "Polygon")):
             if building:
                 self.buildings.append(polygon)
                 height = {k: tags[k] for k in ("height", "building:levels") if k in tags}
@@ -295,6 +303,13 @@ def main():
     }
     world = MapData(boundary, tiles)
     world.apply_file(str(fetch(OSM, args.cache / "missouri.osm.pbf", sources)), locations=True)
+    if world.skipped_osm_areas or world.skipped_osm_ways:
+        print(
+            f"Warning: skipped {world.skipped_osm_areas} malformed OSM areas and "
+            f"{world.skipped_osm_ways} malformed OSM road ways while parsing the extract",
+            file=sys.stderr,
+            flush=True,
+        )
     if not world.buildings or not any(tile["roads"] for tile in tiles.values()):
         raise RuntimeError("OSM extract is missing roads or buildings in the coverage area")
     microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
@@ -313,7 +328,11 @@ def main():
         if (math.floor(point.x / SIZE), math.floor(point.y / SIZE)) not in tiles:
             raise RuntimeError(f"Missing spawn tile for {name}")
         spawns.append({"name": name, "x": point.x, "z": point.y})
-    write_json(args.out / "sources.json", {"snapshot": snapshot, **provenance})
+    write_json(args.out / "sources.json", {
+        "snapshot": snapshot, **provenance,
+        "skipped_osm_areas": world.skipped_osm_areas,
+        "skipped_osm_ways": world.skipped_osm_ways,
+    })
     temporary = args.out / "index.json.tmp"
     write_json(temporary, {
         "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP,
