@@ -5,6 +5,7 @@ const LOAD_RADIUS = 2200;
 const DROP_RADIUS = 2800;
 const MAX_DOWNLOADS = 5;
 const MAX_IMAGE_DOWNLOADS = 5;
+const MAX_IMAGE_FAILURES = 3;
 const BUCKET = 25;
 const RETRY_MS = 3000;
 const MAX_BUILD_FAILURES = 3;
@@ -83,6 +84,8 @@ export class World {
     this.tiles = new Map();
     this.pending = new Map();
     this.imagesPending = new Map();
+    this.imageFailures = new Map();
+    this.missingImagery = new Set((manifest.missingImagery ?? []).map(([i, j]) => key(i, j)));
     this.decoded = new Map();
     this.failed = new Map();
     this.buildFailures = new Map();
@@ -160,7 +163,8 @@ export class World {
     }
     if (this.manifest.imagery === 'webp' && this.imagesPending.size < MAX_IMAGE_DOWNLOADS) {
       const nearby = Array.from(this.tiles.entries())
-        .filter(([id, tile]) => !tile.image && !this.imagesPending.has(id) && (tile.imageRetry ?? 0) <= now)
+        .filter(([id, tile]) => !tile.image && !this.imagesPending.has(id) && !this.missingImagery.has(id)
+          && (this.imageFailures.get(id) ?? 0) < MAX_IMAGE_FAILURES && (tile.imageRetry ?? 0) <= now)
         .map(([id, tile]) => [distanceToTile(x, z, tile.i, tile.j, size), id, tile])
         .filter(([distance]) => distance <= LOAD_RADIUS)
         .sort(([a], [b]) => a - b);
@@ -204,10 +208,15 @@ export class World {
         return;
       }
       applyImagery(tile, image);
+      this.imageFailures.delete(id);
     } catch (error) {
       if (!abort.signal.aborted) {
+        const attempts = (this.imageFailures.get(id) ?? 0) + 1;
+        this.imageFailures.set(id, attempts);
         tile.imageRetry = performance.now() + RETRY_MS;
-        console.warn('Aerial tile unavailable', id, error);
+        console.warn(attempts === MAX_IMAGE_FAILURES
+          ? `Aerial tile ${id} failed ${attempts} times. Using vertex-colored ground for this session.`
+          : `Aerial tile ${id} unavailable (attempt ${attempts}/${MAX_IMAGE_FAILURES}).`, error);
       }
     } finally {
       this.imagesPending.delete(id);

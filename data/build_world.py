@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -204,6 +204,10 @@ def aerial_url(i, j):
     })
 
 
+class AerialBlockError(Exception):
+    """An aerial export could not be fetched or decoded after retries."""
+
+
 def imagery_block(i, j, keys, cache):
     url = aerial_url(i, j)
     cache_key = hashlib.sha256(url.encode()).hexdigest()[:20]
@@ -223,7 +227,7 @@ def imagery_block(i, j, keys, cache):
         except (OSError, RuntimeError, ValueError) as error:
             path.unlink(missing_ok=True)
             if attempt == 3:
-                raise RuntimeError(f"Could not cache aerial imagery for block {i},{j}: {error}") from error
+                raise AerialBlockError(f"Could not cache aerial imagery for block {i},{j}: {error}") from error
             cause = error.__cause__
             retry_after = cause.headers.get("Retry-After", "") if isinstance(cause, HTTPError) else ""
             time.sleep(int(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1))
@@ -241,14 +245,22 @@ def build_imagery(tiles, cache, sources):
         blocks[x // IMAGE_BLOCK * IMAGE_BLOCK, z // IMAGE_BLOCK * IMAGE_BLOCK].append((x, z))
     print(f"Fetching or restoring {len(blocks)} USGS aerial image blocks", flush=True)
     images = {}
+    skipped = 0
     with ThreadPoolExecutor(max_workers=4) as executor:
         jobs = [executor.submit(imagery_block, i, j, keys, cache) for (i, j), keys in blocks.items()]
-        for job in jobs:
-            hashes, cache_key, keys = job.result()
+        for job in as_completed(jobs):
+            try:
+                hashes, cache_key, keys = job.result()
+            except AerialBlockError as error:
+                skipped += 1
+                print(f"Warning: {error}; affected tiles will use vertex-colored ground", file=sys.stderr, flush=True)
+                continue
             sources.update(hashes)
             for x, z in keys:
                 images[x, z] = cache / f"naip-{cache_key}-{x}_{z}.webp"
-    return images
+    if skipped:
+        print(f"Warning: skipped {skipped} of {len(blocks)} aerial blocks", file=sys.stderr, flush=True)
+    return images, skipped
 
 
 class MapData(osmium.SimpleHandler):
@@ -478,7 +490,7 @@ def main():
         raise RuntimeError("OSM extract is missing roads or buildings in the coverage area")
     microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
     elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
-    images = build_imagery(tiles, args.cache, sources)
+    images, skipped_aerial_blocks = build_imagery(tiles, args.cache, sources)
     builder = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     provenance = {"builder": builder, "sha256": sources}
     snapshot = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:16]
@@ -487,7 +499,8 @@ def main():
     for (x, z), tile in tiles.items():
         tile.pop("extent")
         write_json(directory / f"{x}_{z}.json", tile)
-        shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
+        if (x, z) in images:
+            shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
     spawns = []
     for name, lon, lat in SPAWNS:
         point = project(shapely.Point(lon, lat))
@@ -504,6 +517,7 @@ def main():
         "snapshot": snapshot, **provenance,
         "skipped_osm_areas": world.skipped_osm_areas,
         "skipped_osm_ways": world.skipped_osm_ways,
+        "skipped_aerial_blocks": skipped_aerial_blocks,
         "tile_count": len(tiles),
         "tile_bytes": sum(path.stat().st_size for path in directory.iterdir() if path.suffix in (".json", ".webp")),
         "imagery_bytes": sum(path.stat().st_size for path in images.values()),
@@ -513,6 +527,7 @@ def main():
         "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP, "imagery": "webp", "imageryPixels": IMAGE_PIXELS,
         "coverage": "St. Louis County and St. Louis City, Missouri (GEOIDs 29189, 29510)",
         "tiles": sorted(tiles), "spawns": spawns,
+        "missingImagery": sorted(tiles.keys() - images.keys()),
     })
     temporary.replace(args.out / "index.json")
     total = sum(path.stat().st_size for path in directory.iterdir()) + sum(

@@ -226,6 +226,7 @@ const translucentRoad = new THREE.MeshLambertMaterial({
 
 export function applyImagery(tile, image) {
   const texture = new THREE.Texture(image);
+  texture.flipY = false;
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = 8;
   texture.needsUpdate = true;
