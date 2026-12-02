@@ -1,4 +1,4 @@
-# STL Drive
+# GATEWAY
 
 Drive a sedan through St. Louis County and St. Louis City, Missouri. The starting point is Hudson Ave in Rock Hill (38.6088, −90.3754).
 
