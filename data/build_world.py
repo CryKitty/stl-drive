@@ -7,6 +7,7 @@ import json
 import math
 import shutil
 from pathlib import Path
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -46,9 +47,12 @@ def fetch(url, path, sources):
         temporary = path.with_suffix(path.suffix + ".part")
         print(f"Downloading {url}", flush=True)
         request = Request(url, headers={"User-Agent": "STL-Drive snapshot builder/1.0"})
-        with urlopen(request, timeout=120) as response, temporary.open("wb") as target:
-            shutil.copyfileobj(response, target)
-        temporary.replace(path)
+        try:
+            with urlopen(request, timeout=120) as response, temporary.open("wb") as target:
+                shutil.copyfileobj(response, target)
+            temporary.replace(path)
+        except (URLError, OSError) as error:
+            raise RuntimeError(f"Could not download {url}: {error}") from error
     with path.open("rb") as source:
         sources[url] = hashlib.file_digest(source, "sha256").hexdigest()
     return path
@@ -206,8 +210,6 @@ def add_microsoft(map_data, cache, sources, catalog_url):
             if key not in keys:
                 continue
             location = row["Location"]
-            if location != "UnitedStates":
-                continue
             # Country shards for the same quadkey may coexist.
             shard = hashlib.sha256(row["Url"].encode()).hexdigest()[:12]
             if shard in namespaces:
