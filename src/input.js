@@ -2,13 +2,16 @@ import { clamp } from './geo.js';
 
 export class Controls {
   keys = new Set();
+  optionsHeld = false;
+  controllerIndex = null;
 
   constructor(cycleCamera) {
+    this.cycleCamera = cycleCamera;
     window.addEventListener('keydown', event => {
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(event.code)
           && !event.target.closest?.('button')) event.preventDefault();
       if (event.code === 'Space' && event.target.closest?.('button')) return;
-      if (event.code === 'KeyC' && !event.repeat) cycleCamera();
+      if (event.code === 'KeyC' && !event.repeat) this.cycleCamera();
       this.keys.add(event.code);
     });
     window.addEventListener('keyup', event => this.keys.delete(event.code));
@@ -17,6 +20,11 @@ export class Controls {
 
   read() {
     const gamepad = Array.from(navigator.getGamepads?.() ?? []).find(pad => pad?.connected && pad.mapping === 'standard');
+    const options = gamepad?.buttons[9]?.pressed ?? false;
+    const index = gamepad?.index ?? null;
+    if (options && (!this.optionsHeld || this.controllerIndex !== index)) this.cycleCamera();
+    this.optionsHeld = options;
+    this.controllerIndex = index;
     if (gamepad) {
       const axis = gamepad.axes[0] ?? 0;
       return {

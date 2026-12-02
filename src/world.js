@@ -6,6 +6,7 @@ const DROP_RADIUS = 2800;
 const MAX_DOWNLOADS = 5;
 const BUCKET = 25;
 const RETRY_MS = 3000;
+const MAX_BUILD_FAILURES = 3;
 const key = (x, z) => `${x}_${z}`;
 
 async function json(url, signal) {
@@ -82,6 +83,8 @@ export class World {
     this.pending = new Map();
     this.decoded = new Map();
     this.failed = new Map();
+    this.buildFailures = new Map();
+    this.skipped = new Map();
   }
 
   stream(x, z) {
@@ -108,7 +111,7 @@ export class World {
       for (let i = Math.floor((x - LOAD_RADIUS) / size); i <= Math.floor((x + LOAD_RADIUS) / size); i++) {
         const id = key(i, j);
         const distance = distanceToTile(x, z, i, j, size);
-        if (distance <= LOAD_RADIUS && this.available.has(id) && !this.tiles.has(id)) {
+        if (distance <= LOAD_RADIUS && this.available.has(id) && !this.tiles.has(id) && !this.skipped.has(id)) {
           wanted.push({ id, i, j, distance });
         }
       }
@@ -125,9 +128,23 @@ export class World {
         this.scene.add(tile.mesh);
         this.tiles.set(next.id, tile);
         this.failed.delete(next.id);
+        this.buildFailures.delete(next.id);
       } catch (error) {
-        this.failed.set(next.id, now + RETRY_MS);
-        console.error('Tile construction failed', next.id, error);
+        const attempts = (this.buildFailures.get(next.id) ?? 0) + 1;
+        if (attempts < MAX_BUILD_FAILURES) {
+          this.buildFailures.set(next.id, attempts);
+          this.failed.set(next.id, now + RETRY_MS);
+          console.warn(`Tile ${next.id} failed to build (attempt ${attempts}/${MAX_BUILD_FAILURES})`, error);
+        } else {
+          this.buildFailures.delete(next.id);
+          this.failed.delete(next.id);
+          const { x, z, size, step, heights } = tile;
+          const valid = Array.isArray(heights) && heights.length === (size / step + 1) ** 2
+            && heights.every(Number.isFinite);
+          // Keep safe elevation data so the sedan and its camera can still cross the tile.
+          this.skipped.set(next.id, { x, z, size, step, heights: valid ? heights : null });
+          console.warn(`Tile ${next.id} failed to build ${attempts} times. Skipping it for this session and allowing passage without its building collisions.`, error);
+        }
       }
     }
     // Bound network work and the number of parsed tiles waiting for a render frame.
@@ -162,12 +179,26 @@ export class World {
   }
 
   tileAt(x, z) {
-    return this.tiles.get(key(Math.floor(x / this.size), Math.floor(z / this.size)));
+    const id = key(Math.floor(x / this.size), Math.floor(z / this.size));
+    return this.tiles.get(id) ?? this.skipped.get(id);
   }
 
   height(x, z) {
     const tile = this.tileAt(x, z);
-    return tile ? sampleHeight(tile, x, z) : undefined;
+    if (!tile) return undefined;
+    if (tile.heights) return sampleHeight(tile, x, z);
+
+    // If elevation itself was malformed, extend the closest loaded edge into the skipped tile.
+    let nearest;
+    let distance = Infinity;
+    for (const loaded of this.tiles.values()) {
+      const next = distanceToTile(x, z, loaded.i, loaded.j, loaded.size);
+      if (next < distance) {
+        nearest = loaded;
+        distance = next;
+      }
+    }
+    return nearest ? sampleHeight(nearest, x, z) : 0;
   }
 
   roadAt(x, z, yaw = 0, search = 0) {
@@ -191,7 +222,7 @@ export class World {
 
     if (!search) {
       const tile = this.tileAt(x, z);
-      const segments = tile?.segments.get(key(Math.floor(x / BUCKET), Math.floor(z / BUCKET)));
+      const segments = tile?.segments?.get(key(Math.floor(x / BUCKET), Math.floor(z / BUCKET)));
       for (const segment of segments ?? []) consider(segment);
       return best;
     }
@@ -215,7 +246,9 @@ export class World {
     const tested = new Set();
     for (let j = Math.floor(car[1] / this.size); j <= Math.floor(car[3] / this.size); j++) {
       for (let i = Math.floor(car[0] / this.size); i <= Math.floor(car[2] / this.size); i++) {
-        const tile = this.tiles.get(key(i, j));
+        const id = key(i, j);
+        if (this.skipped.has(id)) continue;
+        const tile = this.tiles.get(id);
         if (!tile) return false;
         let collision = false;
         buckets(car, id => {

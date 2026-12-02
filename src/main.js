@@ -133,7 +133,7 @@ async function start() {
     if (state.gamepad !== gamepad) {
       gamepad = state.gamepad;
       controlsLine.textContent = gamepad
-        ? 'Left stick · R2 throttle · L2 brake · Circle handbrake · C camera'
+        ? 'Left stick · R2 throttle · L2 brake · Circle handbrake · Options / C camera'
         : 'WASD / arrows · Space handbrake · C camera';
     }
     if (active) {
