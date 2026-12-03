@@ -226,7 +226,7 @@ export class World {
     if (!this.detailPending) {
       const candidates = [...this.tiles].filter(([id, tile]) =>
         this.details.has(id) && tile.image && !tile.detailImage
-        && (this.detailFailures.get(id) ?? 0) < MAX_IMAGE_FAILURES);
+        && (tile.detailRetry ?? 0) <= now && (this.detailFailures.get(id) ?? 0) < MAX_IMAGE_FAILURES);
       const byDistance = tile => distanceToTile(x, z, tile.i, tile.j, size);
       candidates.sort(([, a], [, b]) => byDistance(a) - byDistance(b));
       const nextDetail = candidates.find(([, tile]) => byDistance(tile) <= DETAIL_LOAD_RADIUS
@@ -307,6 +307,7 @@ export class World {
     } catch (error) {
       if (!abort.signal.aborted) {
         this.detailFailures.set(id, (this.detailFailures.get(id) ?? 0) + 1);
+        tile.detailRetry = performance.now() + RETRY_MS;
         console.warn('Optional aerial detail unavailable', id, error);
       }
     } finally {

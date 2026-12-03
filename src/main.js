@@ -159,7 +159,7 @@ async function start() {
         ? 'Left stick · R2 throttle · L2 brake · Circle handbrake · Options / C camera'
         : 'WASD / arrows · Space handbrake · C camera';
     }
-    if (active) {
+    if (active && world.tileAt(sedan.x, sedan.z)) {
       accumulator += dt;
       while (accumulator >= tick) {
         sedan.step(world, state, tick);
