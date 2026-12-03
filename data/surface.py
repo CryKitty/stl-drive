@@ -2,9 +2,11 @@
 import hashlib
 import json
 import math
+import os
 import re
+import subprocess
 from collections import Counter
-from urllib.parse import urlencode, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 
 import laspy
 import numpy as np
@@ -17,6 +19,9 @@ from shapely import contains_xy
 from shapely.geometry import LineString, Polygon
 
 TNM = "https://tnmaccess.nationalmap.gov/api/v1/products"
+# The anonymous usgs-lidar-public bucket contains reorganized Entwine tiles.
+# The Requester Pays bucket preserves the original LAZ objects selected by TNM.
+RAW_LIDAR_BUCKET = "usgs-lidar"
 CELL_METERS = 1
 CORE_METERS = 4800
 
@@ -35,7 +40,56 @@ def measured_building_height(surface, ground, minimum_coverage=0.35):
     return round(height, 2)
 
 
+def raw_lidar_uri(tnm_url):
+    path = unquote(urlparse(tnm_url).path)
+    match = re.fullmatch(
+        r"/vdelivery/Datasets/Staged/Elevation/LPC/Projects/([^/]+)/(?:[^/]+/)*laz/([^/]+\.laz)",
+        path, flags=re.IGNORECASE,
+    )
+    if not match:
+        raise RuntimeError(f"No original AWS LAZ mapping for TNM product {tnm_url}")
+    project, filename = match.groups()
+    project = project.removeprefix("USGS_LPC_")
+    return f"s3://{RAW_LIDAR_BUCKET}/Projects/{project}/{filename}"
+
+
+def download_raw_lidar(uri, path, project_objects):
+    if os.environ.get("GATEWAY_LIDAR_REQUESTER_PAYS") != "1":
+        raise RuntimeError(
+            "Uncached original AWS LAZ files use Requester Pays. "
+            "Set GATEWAY_LIDAR_REQUESTER_PAYS=1 with a configured AWS CLI to accept charges, "
+            "or set GATEWAY_LIDAR_SOURCE=rockyweb to use the USGS download server."
+        )
+    project, filename = urlparse(uri).path.lstrip("/").rsplit("/", 1)
+    temporary = path.with_suffix(path.suffix + ".part")
+    try:
+        if project not in project_objects:
+            listing = subprocess.run([
+                "aws", "s3api", "list-objects-v2", "--bucket", RAW_LIDAR_BUCKET,
+                "--prefix", f"{project}/", "--request-payer", "requester", "--region", "us-west-2",
+                "--query", "Contents[].Key", "--output", "json",
+            ], check=True, capture_output=True, text=True)
+            keys = json.loads(listing.stdout) or []
+            project_objects[project] = keys
+        matches = [key for key in project_objects[project] if key.rsplit("/", 1)[-1] == filename]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one original LAZ object for {uri}, found {len(matches)}")
+        uri = f"s3://{RAW_LIDAR_BUCKET}/{matches[0]}"
+        subprocess.run([
+            "aws", "s3", "cp", uri, str(temporary), "--request-payer", "requester",
+            "--region", "us-west-2", "--only-show-errors",
+        ], check=True)
+        temporary.replace(path)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"Could not download original lidar object {uri}: {error}") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def cached_products(bounds, cache, sources, fetch):
+    source = os.environ.get("GATEWAY_LIDAR_SOURCE", "aws")
+    if source not in ("aws", "rockyweb"):
+        raise ValueError("GATEWAY_LIDAR_SOURCE must be aws or rockyweb")
     offset = 0
     page_size = 100
     urls = set()
@@ -60,10 +114,19 @@ def cached_products(bounds, cache, sources, fetch):
             break
     if not urls:
         raise RuntimeError("USGS lidar catalog has no LAS/LAZ products covering the requested area")
+    project_objects = {}
     for url in sorted(urls):
         suffix = urlparse(url).path.rsplit(".", 1)[-1].lower()
         name = f"lpc-{hashlib.sha256(url.encode()).hexdigest()[:20]}.{suffix}"
-        yield fetch(url, cache / name, sources)
+        path = cache / name
+        # Keep both the old TNM catalog cache and hashes of the original URLs
+        # so tiles already fetched from Rockyweb are reusable without billing.
+        if path.exists() or source == "rockyweb":
+            yield fetch(url, path, sources)
+            continue
+        uri = raw_lidar_uri(url)
+        download_raw_lidar(uri, path, project_objects)
+        yield fetch(url, path, sources)
 
 
 def new_surface(cells):

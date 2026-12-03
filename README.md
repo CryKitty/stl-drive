@@ -48,6 +48,10 @@ Map services and data available from U.S. Geological Survey, National Geospatial
 
 The default lidar search covers the Rock Hill core. The catalog responses and LAS/LAZ downloads live in the same source cache as the other map inputs. Keep that cache on refresh if you want the same imagery and surveyed returns, or pass `--lidar-directory PATH` to use a directory of existing USGS point-cloud files. Use `--lidar-radius-km` to extend the lidar search or set it to zero for an imagery-only build. The lidar layer changes visual roof peaks and adds instanced trees. Driveable height still uses the original DEM.
 
+TNM still selects the same projects and tiles and supplies the same on-disk cache keys. Uncached LAZ transfers default to the [original USGS 3DEP AWS collection](https://registry.opendata.aws/usgs-lidar/) in `us-west-2`. For MO Saint Louis 2017, the builder lists `s3://usgs-lidar/Projects/MO_Saint_Louis_Lidar_2017_B17/` and resolves the exact TNM filename, such as `USGS_LPC_MO_Saint_Louis_Lidar_2017_B17_7223_4271.laz`, within that prefix. The anonymous `usgs-lidar-public` bucket serves Entwine chunks with a different tile layout.
+
+Existing cache hits require no AWS credentials. For missing tiles, use a configured AWS CLI profile and explicitly accept Requester Pays charges with `GATEWAY_LIDAR_REQUESTER_PAYS=1 python data/build_world.py`. Set `GATEWAY_LIDAR_SOURCE=rockyweb` to use the original USGS download URLs instead.
+
 `sources.json` records unique measured, tagged, and default building counts for the full snapshot and core, tree count, and the imagery byte increase for the high-resolution core versus downsampling those same exports to 512 px. For a before/after acceptance check, use Hudson Ave at the same chase-camera setting in both builds. Compare house height and brick facades, roof slopes and colors, and tree canopy along the first drive toward Manchester Road.
 
 Run `python -m unittest discover -s test -p 'test_*.py'` in the Python environment for the pipeline tests.

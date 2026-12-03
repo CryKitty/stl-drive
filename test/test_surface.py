@@ -1,13 +1,16 @@
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import laspy
 import numpy as np
 from pyproj import CRS
 from shapely.geometry import box
 
-from data.surface import canopy_trees, measured_building_height, read_surface
+from data.surface import cached_products, canopy_trees, download_raw_lidar, measured_building_height, raw_lidar_uri, read_surface
 
 
 class SurfaceStatisticTest(unittest.TestCase):
@@ -49,3 +52,54 @@ class SurfaceStatisticTest(unittest.TestCase):
         canopy[14, 14] = 112
         trees = canopy_trees(canopy, (0, 0), 20, terrain, [(box(0, 0, 9, 9), 1)])
         self.assertEqual(trees, [[14.5, 14.5, 12.0, 3.2]])
+
+
+class LidarSourceTest(unittest.TestCase):
+    tile_name = "USGS_LPC_MO_Saint_Louis_Lidar_2017_B17_7223_4271.laz"
+    tnm_url = ("https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/"
+               "MO_Saint_Louis_Lidar_2017_B17/MO_StLouis_2017/LAZ/" + tile_name)
+
+    def test_original_aws_key_uses_tnm_project_and_exact_filename(self):
+        self.assertEqual(raw_lidar_uri(self.tnm_url),
+                         "s3://usgs-lidar/Projects/MO_Saint_Louis_Lidar_2017_B17/" + self.tile_name)
+
+    def test_cached_rockyweb_tile_and_aws_transfer_use_the_same_cache_key(self):
+        catalog = {"items": [{"downloadURL": self.tnm_url}], "total": 1}
+        digest = hashlib.sha256(self.tnm_url.encode()).hexdigest()[:20]
+        with tempfile.TemporaryDirectory() as temporary, patch.dict("os.environ", {"GATEWAY_LIDAR_SOURCE": "aws"}):
+            cache = Path(temporary)
+            tile = cache / f"lpc-{digest}.laz"
+
+            def fetch(url, path, sources):
+                if path.suffix == ".json":
+                    path.write_text(json.dumps(catalog))
+                self.assertTrue(path.is_file())
+                return path
+
+            transfer = Mock(side_effect=lambda uri, path, projects: path.write_bytes(b"fixture"))
+            with patch("data.surface.download_raw_lidar", transfer):
+                self.assertEqual(list(cached_products((-91, 38, -90, 39), cache, {}, fetch)), [tile])
+                self.assertEqual(list(cached_products((-91, 38, -90, 39), cache, {}, fetch)), [tile])
+            transfer.assert_called_once_with(raw_lidar_uri(self.tnm_url), tile, {})
+
+    def test_paid_download_requires_opt_in(self):
+        with patch.dict("os.environ", clear=True), patch("data.surface.subprocess.run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Requester Pays"):
+                download_raw_lidar(raw_lidar_uri(self.tnm_url), Path("fixture.laz"), {})
+            run.assert_not_called()
+
+
+    def test_aws_download_resolves_nested_object_without_renaming_the_tile(self):
+        key = "Projects/MO_Saint_Louis_Lidar_2017_B17/MO_StLouis_2017/LAZ/" + self.tile_name
+        with tempfile.TemporaryDirectory() as temporary, patch.dict("os.environ", {"GATEWAY_LIDAR_REQUESTER_PAYS": "1"}):
+            tile = Path(temporary) / "cached.laz"
+
+            def aws(args, **kwargs):
+                if args[1] == "s3api":
+                    return Mock(stdout=json.dumps([key]))
+                Path(args[4]).write_bytes(b"fixture")
+
+            with patch("data.surface.subprocess.run", side_effect=aws) as run:
+                download_raw_lidar(raw_lidar_uri(self.tnm_url), tile, {})
+            self.assertEqual(tile.read_bytes(), b"fixture")
+            self.assertEqual(run.call_args.args[0][3], "s3://usgs-lidar/" + key)
