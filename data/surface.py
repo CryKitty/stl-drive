@@ -1,17 +1,16 @@
 """Visual measurements from 3DEP first returns and National Map aerial pixels."""
+import gzip
 import hashlib
 import json
 import math
-import os
 import re
-import subprocess
 from collections import Counter
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import urlencode, urlparse
 
 import laspy
 import numpy as np
 from PIL import Image
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from rasterio.features import rasterize
 from rasterio.transform import Affine
 from scipy.ndimage import maximum_filter, uniform_filter
@@ -19,9 +18,8 @@ from shapely import contains_xy
 from shapely.geometry import LineString, Polygon
 
 TNM = "https://tnmaccess.nationalmap.gov/api/v1/products"
-# The anonymous usgs-lidar-public bucket contains reorganized Entwine tiles.
-# The Requester Pays bucket preserves the original LAZ objects selected by TNM.
-RAW_LIDAR_BUCKET = "usgs-lidar"
+EPT_PROJECT = "USGS_LPC_MO_StLouis_2017_LAS_2018"
+EPT_URL = f"https://usgs-lidar-public.s3.us-west-2.amazonaws.com/{EPT_PROJECT}"
 CELL_METERS = 1
 CORE_METERS = 4800
 
@@ -40,56 +38,7 @@ def measured_building_height(surface, ground, minimum_coverage=0.35):
     return round(height, 2)
 
 
-def raw_lidar_uri(tnm_url):
-    path = unquote(urlparse(tnm_url).path)
-    match = re.fullmatch(
-        r"/vdelivery/Datasets/Staged/Elevation/LPC/Projects/([^/]+)/(?:[^/]+/)*laz/([^/]+\.laz)",
-        path, flags=re.IGNORECASE,
-    )
-    if not match:
-        raise RuntimeError(f"No original AWS LAZ mapping for TNM product {tnm_url}")
-    project, filename = match.groups()
-    project = project.removeprefix("USGS_LPC_")
-    return f"s3://{RAW_LIDAR_BUCKET}/Projects/{project}/{filename}"
-
-
-def download_raw_lidar(uri, path, project_objects):
-    if os.environ.get("GATEWAY_LIDAR_REQUESTER_PAYS") != "1":
-        raise RuntimeError(
-            "Uncached original AWS LAZ files use Requester Pays. "
-            "Set GATEWAY_LIDAR_REQUESTER_PAYS=1 with a configured AWS CLI to accept charges, "
-            "or set GATEWAY_LIDAR_SOURCE=rockyweb to use the USGS download server."
-        )
-    project, filename = urlparse(uri).path.lstrip("/").rsplit("/", 1)
-    temporary = path.with_suffix(path.suffix + ".part")
-    try:
-        if project not in project_objects:
-            listing = subprocess.run([
-                "aws", "s3api", "list-objects-v2", "--bucket", RAW_LIDAR_BUCKET,
-                "--prefix", f"{project}/", "--request-payer", "requester", "--region", "us-west-2",
-                "--query", "Contents[].Key", "--output", "json",
-            ], check=True, capture_output=True, text=True)
-            keys = json.loads(listing.stdout) or []
-            project_objects[project] = keys
-        matches = [key for key in project_objects[project] if key.rsplit("/", 1)[-1] == filename]
-        if len(matches) != 1:
-            raise RuntimeError(f"Expected one original LAZ object for {uri}, found {len(matches)}")
-        uri = f"s3://{RAW_LIDAR_BUCKET}/{matches[0]}"
-        subprocess.run([
-            "aws", "s3", "cp", uri, str(temporary), "--request-payer", "requester",
-            "--region", "us-west-2", "--only-show-errors",
-        ], check=True)
-        temporary.replace(path)
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(f"Could not download original lidar object {uri}: {error}") from error
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def cached_products(bounds, cache, sources, fetch):
-    source = os.environ.get("GATEWAY_LIDAR_SOURCE", "aws")
-    if source not in ("aws", "rockyweb"):
-        raise ValueError("GATEWAY_LIDAR_SOURCE must be aws or rockyweb")
     offset = 0
     page_size = 100
     urls = set()
@@ -114,26 +63,102 @@ def cached_products(bounds, cache, sources, fetch):
             break
     if not urls:
         raise RuntimeError("USGS lidar catalog has no LAS/LAZ products covering the requested area")
-    project_objects = {}
     for url in sorted(urls):
         suffix = urlparse(url).path.rsplit(".", 1)[-1].lower()
         name = f"lpc-{hashlib.sha256(url.encode()).hexdigest()[:20]}.{suffix}"
-        path = cache / name
-        # Keep both the old TNM catalog cache and hashes of the original URLs
-        # so tiles already fetched from Rockyweb are reusable without billing.
-        if path.exists() or source == "rockyweb":
-            yield fetch(url, path, sources)
-            continue
-        uri = raw_lidar_uri(url)
-        download_raw_lidar(uri, path, project_objects)
-        yield fetch(url, path, sources)
+        yield fetch(url, cache / name, sources)
+
+
+def ept_nodes(bounds, bbox, hierarchy):
+    """Return all positive-count nodes overlapping the horizontal query."""
+    root = "0-0-0-0"
+    pages = [root]
+    visited = set()
+    nodes = {}
+    while pages:
+        page = pages.pop()
+        if page in visited:
+            raise RuntimeError(f"Repeated EPT hierarchy page {page}")
+        visited.add(page)
+        for key, count in hierarchy(page).items():
+            depth, x, y, _ = map(int, key.split("-"))
+            width = (bounds[3] - bounds[0]) / 2 ** depth
+            height = (bounds[4] - bounds[1]) / 2 ** depth
+            left, bottom = bounds[0] + x * width, bounds[1] + y * height
+            if left > bbox[2] or left + width < bbox[0] or bottom > bbox[3] or bottom + height < bbox[1]:
+                continue
+            if count == -1:
+                pages.append(key)
+            elif count > 0:
+                nodes[key] = count
+    return sorted(nodes, key=lambda key: tuple(map(int, key.split("-"))))
+
+
+def ept_srs(metadata):
+    srs = metadata["srs"]
+    authority = srs.get("authority", "EPSG")
+    native = CRS.from_user_input(srs.get("wkt") or f"{authority}:{srs['horizontal']}")
+    horizontal = native.sub_crs_list[0] if native.is_compound else native
+    vertical = srs.get("vertical")
+    if vertical:
+        meters = CRS.from_user_input(f"{authority}:{vertical}").axis_info[0].unit_conversion_factor
+    elif len(native.axis_info) >= 3:
+        meters = native.axis_info[2].unit_conversion_factor
+    else:
+        # This USGS EPT project uses meter elevations. A chunk with an
+        # explicit vertical CRS can supply its unit when the index omits it.
+        meters = None
+    return horizontal, meters
+
+
+def cached_ept(bounds, crs, cache, sources, fetch):
+    cache = cache / EPT_PROJECT
+
+    def get(relative):
+        path = cache / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return fetch(f"{EPT_URL}/{relative}", path, sources)
+
+    metadata = json.loads(get("ept.json").read_text())
+    dimensions = {dimension["name"] for dimension in metadata["schema"]}
+    if metadata["dataType"] != "laszip" or not {"X", "Y", "Z", "ReturnNumber", "Classification"} <= dimensions:
+        raise RuntimeError("The EPT project must provide LAZ with XYZ, return numbers, and classifications")
+    hierarchy_type = metadata.get("hierarchyType", "json")
+    if hierarchy_type not in ("gzip", "json"):
+        raise RuntimeError(f"Unsupported EPT hierarchy type: {hierarchy_type}")
+
+    def hierarchy(page):
+        if hierarchy_type == "gzip":
+            with gzip.open(get(f"ept-hierarchy/{page}.json.gz"), "rt") as file:
+                return json.load(file)
+        return json.loads(get(f"ept-hierarchy/{page}.json").read_text())
+
+    horizontal, meters = ept_srs(metadata)
+    bbox = Transformer.from_crs(crs, horizontal, always_xy=True).transform_bounds(*bounds, densify_pts=21)
+    nodes = ept_nodes(metadata["bounds"], bbox, hierarchy)
+    if not nodes:
+        raise RuntimeError("The EPT project contains no nodes overlapping the lidar bounds")
+    max_depth = max(int(key.split("-", 1)[0]) for key in nodes)
+    spacing = (metadata["bounds"][3] - metadata["bounds"][0]) / (metadata["span"] * 2 ** max_depth)
+    print(f"EPT Rock Hill query: {len(nodes):,} LAZ chunks, depths 0–{max_depth}, "
+          f"deepest nominal spacing {spacing:.3f} in source horizontal units", flush=True)
+
+    def paths():
+        total = 0
+        for key in nodes:
+            path = get(f"ept-data/{key}.laz")
+            total += path.stat().st_size
+            yield path
+        print(f"EPT Rock Hill payload: {len(nodes):,} LAZ chunks, {total:,} bytes", flush=True)
+
+    return paths(), (horizontal, meters)
 
 
 def new_surface(cells):
     return np.full((cells, cells), -np.inf, np.float32)
 
 
-def read_surface(paths, keys, tile_size, origin, crs):
+def read_surface(paths, keys, tile_size, origin, crs, ept=None):
     """Rasterize the highest valid first return and canopy return into 1 m cells."""
     cells = tile_size // CELL_METERS
     rasters = {}
@@ -141,16 +166,21 @@ def read_surface(paths, keys, tile_size, origin, crs):
         print(f"Rasterizing lidar {path.name}", flush=True)
         with laspy.open(path) as source:
             native = source.header.parse_crs()
-            if native is None or not native.axis_info:
-                raise RuntimeError(f"Lidar file has no usable CRS: {path}")
-            horizontal = native.sub_crs_list[0] if native.is_compound else native
-            # USGS projects commonly supply a compound CRS. Files with only a
-            # horizontal CRS use the project's horizontal linear unit for Z.
-            z_axis = native.axis_info[2] if len(native.axis_info) >= 3 else horizontal.axis_info[0]
-            if horizontal.is_geographic and len(native.axis_info) < 3:
-                raise RuntimeError(f"Lidar file has no linear vertical unit: {path}")
-            unit = z_axis.unit_conversion_factor
+            if ept:
+                horizontal, unit = ept
+                if unit is None:
+                    unit = native.axis_info[2].unit_conversion_factor if native and len(native.axis_info) >= 3 else 1.0
+            else:
+                if native is None or not native.axis_info:
+                    raise RuntimeError(f"Lidar file has no usable CRS: {path}")
+                horizontal = native.sub_crs_list[0] if native.is_compound else native
+                # Files with only a projected CRS normally use its linear unit for Z.
+                if horizontal.is_geographic and len(native.axis_info) < 3:
+                    raise RuntimeError(f"Lidar file has no linear vertical unit: {path}")
+                z_axis = native.axis_info[2] if len(native.axis_info) >= 3 else horizontal.axis_info[0]
+                unit = z_axis.unit_conversion_factor
             convert = Transformer.from_crs(horizontal, crs, always_xy=True)
+            # laspy applies the LAS header's scale and offset per chunk.
             for points in source.chunk_iterator(500_000):
                 classification = np.asarray(points.classification)
                 first = (np.asarray(points.return_number) == 1) & ~np.isin(classification, [7, 9, 18])

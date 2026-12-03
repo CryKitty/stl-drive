@@ -6,6 +6,7 @@ import hashlib
 import heapq
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -541,6 +542,7 @@ def main():
                   if args.lidar_radius_km and world.primary_spawn.distance(tile["extent"]) <= args.lidar_radius_km * 1000}
     rasters = {}
     if lidar_keys:
+        ept = None
         if args.lidar_directory:
             paths = sorted(path for path in args.lidar_directory.rglob("*") if path.suffix.lower() in (".las", ".laz"))
             if not paths:
@@ -553,10 +555,16 @@ def main():
             right = ORIGIN[0] + (max(i for i, _ in lidar_keys) + 1) * SIZE
             bottom = ORIGIN[1] - (max(j for _, j in lidar_keys) + 1) * SIZE
             top = ORIGIN[1] - min(j for _, j in lidar_keys) * SIZE
-            inverse = Transformer.from_crs(CRS, "EPSG:4326", always_xy=True)
-            bounds = inverse.transform_bounds(left, bottom, right, top)
-            paths = surface.cached_products(bounds, args.cache, sources, fetch)
-        rasters = surface.read_surface(paths, lidar_keys, SIZE, ORIGIN, CRS)
+            source = os.environ.get("GATEWAY_LIDAR_SOURCE", "ept")
+            bounds = left, bottom, right, top
+            if source == "ept":
+                paths, ept = surface.cached_ept(bounds, CRS, args.cache, sources, fetch)
+            elif source == "rockyweb":
+                inverse = Transformer.from_crs(CRS, "EPSG:4326", always_xy=True)
+                paths = surface.cached_products(inverse.transform_bounds(*bounds), args.cache, sources, fetch)
+            else:
+                parser.error("GATEWAY_LIDAR_SOURCE must be ept or rockyweb")
+        rasters = surface.read_surface(paths, lidar_keys, SIZE, ORIGIN, CRS, ept=ept)
     lidar_tiles = len(rasters)
     images, skipped_aerial_blocks, core_imagery_delta = build_imagery(tiles, args.cache, sources, core)
     visual = surface.enrich_visuals(tiles, rasters, images, core, SIZE, STEP)
