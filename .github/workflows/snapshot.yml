@@ -36,8 +36,10 @@ jobs:
             exit 1
           fi
           summary=$(sed -n '/^Snapshot payload:/p' snapshot-build.log)
+          visual=$(sed -n '/^Visual coverage:/p' snapshot-build.log)
+          printf '::notice::%s\n' "$visual"
           printf '::notice::%s\n' "$summary"
-          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n\n%s\n' "$summary" "$visual" >> "$GITHUB_STEP_SUMMARY"
       - run: npm run build
       - uses: actions/upload-artifact@v4
         with:

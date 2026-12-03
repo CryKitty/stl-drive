@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { bounds, buildingHeight, inPolygon, overlaps, roadWidth, sampleHeight } from './geo.js';
+import { addTrees, brickFacade, buildingStyle, concreteFacade, noise } from './structures.js';
 
 const material = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
 const palettes = [0x746e58, 0x71765b, 0x535c45, 0x555f5e].map(hex => new THREE.Color(hex));
-const walls = [0x908271, 0x796659, 0xa39986, 0x7a756b, 0x9a8b73].map(hex => new THREE.Color(hex));
 const asphalt = new THREE.Color(0x4f4d49);
 const paint = new THREE.Color(0xa79971);
 
@@ -15,23 +15,26 @@ function mesh(positions, colors) {
   return new THREE.Mesh(geometry, material);
 }
 
-function batch() {
+function batch(surface) {
   const positions = [];
   const colors = [];
+  const coordinates = [];
   return {
-    triangle(a, b, c, color) {
+    triangle(a, b, c, color, uv) {
       positions.push(...a, ...b, ...c);
       for (let i = 0; i < 3; i++) colors.push(color.r, color.g, color.b);
+      if (uv) coordinates.push(...uv);
     },
     addTo(group) {
-      if (positions.length) group.add(mesh(positions, colors));
+      if (!positions.length) return;
+      const object = mesh(positions, colors);
+      if (surface) {
+        object.material = surface;
+        object.geometry.setAttribute('uv', new THREE.Float32BufferAttribute(coordinates, 2));
+      }
+      group.add(object);
     },
   };
-}
-
-function noise(x, z) {
-  const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
-  return n - Math.floor(n);
 }
 
 function ground(tile) {
@@ -174,28 +177,75 @@ function roads(tile, target) {
   }
 }
 
-function buildings(tile, target) {
+function buildings(tile, roofs, brick, concrete) {
   const tint = new THREE.Color();
-  for (const [, , tags, polygon, foundation] of tile.buildings) {
+  for (const [, , tags, polygon, foundation, detail] of tile.buildings) {
     const [outer, ...holes] = polygon;
-    const height = foundation + buildingHeight(tags);
+    const height = detail?.[0] ?? buildingHeight(tags);
+    const { residential, wall, roof, ridge, halfWidth, rise } = buildingStyle(outer, tags, height, detail?.[1]);
+    const facade = residential ? brick : concrete;
+    const eaves = foundation + height - rise;
+    const wallBase = foundation - 0.65;
     const vector = ring => ring.map(([x, z]) => new THREE.Vector2(x, z));
     const faces = THREE.ShapeUtils.triangulateShape(vector(outer), holes.map(vector));
     const vertices = polygon.flat();
-    const top = ([x, z]) => [x, height, z];
-    const base = ([x, z]) => [x, foundation - 0.65, z];
-    const color = walls[Math.floor(noise(...outer[0]) * walls.length)];
-    tint.copy(color).multiplyScalar(0.76);
+    const top = point => {
+      const [x, z] = point;
+      const pitch = rise ? rise * Math.max(0, 1 - Math.abs(ridge(point)) / halfWidth) : 0;
+      return [x, eaves + pitch, z];
+    };
     for (const [a, b, c] of faces) {
-      target.triangle(top(vertices[c]), top(vertices[b]), top(vertices[a]), tint);
+      const triangle = [vertices[c], vertices[b], vertices[a]];
+      const positive = triangle.some(point => ridge(point) > 0);
+      const negative = triangle.some(point => ridge(point) < 0);
+      const slopes = rise && positive && negative
+        ? [clip(triangle, ridge), clip(triangle, point => -ridge(point))] : [triangle];
+      for (const face of slopes) {
+        for (let i = 1; i < face.length - 1; i++) {
+          roofs.triangle(top(face[0]), top(face[i]), top(face[i + 1]), roof);
+        }
+      }
     }
     for (const ring of polygon) {
       for (let i = 0; i < ring.length; i++) {
         const a = ring[i];
         const b = ring[(i + 1) % ring.length];
-        tint.copy(color).multiplyScalar(0.85 + 0.22 * noise(...a));
-        target.triangle(base(a), top(a), top(b), tint);
-        target.triangle(base(a), top(b), base(b), tint);
+        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (length < 0.01) continue;
+        const offset = (noise(...a) - 0.5) * 0.45;
+        const scale = residential ? 7.9 : 10.5;
+        const floor = residential ? 3.05 : 3.6;
+        tint.copy(wall).multiplyScalar(0.86 + 0.23 * noise(...a));
+        const drawWall = (p, q, start, end) => {
+          const pTop = top(p);
+          const qTop = top(q);
+          const pBase = [p[0], wallBase, p[1]];
+          const qBase = [q[0], wallBase, q[1]];
+          const u = offset + start / scale;
+          const v = offset + end / scale;
+          const pEave = [p[0], eaves, p[1]];
+          const qEave = [q[0], eaves, q[1]];
+          const vEave = (eaves - foundation) / floor;
+          facade.triangle(pBase, pEave, qEave, tint, [u, 0, u, vEave, v, vEave]);
+          facade.triangle(pBase, qEave, qBase, tint, [u, 0, v, vEave, v, 0]);
+          // Use the brick-only part of the facade atlas for the gable ends.
+          if (pTop[1] > eaves + 0.01) {
+            facade.triangle(pEave, pTop, qTop, tint, [0.012, 0.031, 0.012, 0.15, 0.40, 0.15]);
+          }
+          if (qTop[1] > eaves + 0.01) {
+            facade.triangle(pEave, qTop, qEave, tint, [0.012, 0.031, 0.40, 0.15, 0.40, 0.031]);
+          }
+        };
+        const p = ridge(a);
+        const q = ridge(b);
+        if (rise && p * q < 0) {
+          const t = p / (p - q);
+          const mid = [THREE.MathUtils.lerp(a[0], b[0], t), THREE.MathUtils.lerp(a[1], b[1], t)];
+          drawWall(a, mid, 0, length * t);
+          drawWall(mid, b, length * t, length);
+        } else {
+          drawWall(a, b, 0, length);
+        }
       }
     }
   }
@@ -209,14 +259,22 @@ export function buildTile(tile) {
   roads(tile, roadBatch);
   roadBatch.addTo(group);
   tile.roadMesh = group.children[1];
-  const buildingBatch = batch();
-  buildings(tile, buildingBatch);
-  buildingBatch.addTo(group);
+  const roofs = batch();
+  const brick = batch(brickFacade);
+  const concrete = batch(concreteFacade);
+  buildings(tile, roofs, brick, concrete);
+  roofs.addTo(group);
+  brick.addTo(group);
+  concrete.addTo(group);
+  addTrees(tile, group);
   return group;
 }
 
 export function disposeTile(group) {
-  for (const child of group.children) child.geometry.dispose();
+  for (const child of group.children) {
+    if (child.isInstancedMesh) child.dispose();
+    else child.geometry.dispose();
+  }
   group.removeFromParent();
 }
 
@@ -230,7 +288,7 @@ export function applyImagery(tile, image) {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = 8;
   texture.needsUpdate = true;
-  tile.ground.material = new THREE.MeshBasicMaterial({ map: texture, color: 0xe6e1d4 });
+  tile.ground.material = new THREE.MeshBasicMaterial({ map: texture, color: 0xf7f4eb });
   if (tile.roadMesh) tile.roadMesh.material = translucentRoad;
   tile.image = image;
 }
