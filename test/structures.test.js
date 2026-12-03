@@ -10,13 +10,13 @@ test('measured roof height sets the peak and a ranch has lower eaves', () => {
     buildings: [['fixture', 'osm', { height: '15', building: 'house' }, footprint, 100, [4.8, [80, 91, 98]]]],
   });
   try {
-    const [, roof, wall] = group.children;
-    const position = roof.geometry.getAttribute('position');
+    const [, mass] = group.children;
+    const position = mass.geometry.getAttribute('position');
     const elevations = Array.from({ length: position.count }, (_, index) => position.getY(index));
     assert.ok(Math.abs(Math.max(...elevations) - 104.8) < 0.001);
     assert.ok(Math.min(...elevations) < 104);
-    assert.ok(wall.material.map);
-    assert.ok(wall.geometry.getAttribute('uv').count > 0);
+    assert.equal(group.children.length, 2);
+    assert.equal(mass.material.map, null);
   } finally {
     disposeTile(group);
   }
@@ -28,9 +28,16 @@ test('commercial roofs remain flat at their measured height', () => {
     buildings: [['fixture', 'osm', { building: 'retail' }, footprint, 100, [7.5, null]]],
   });
   try {
-    const roof = group.children[1].geometry.getAttribute('position');
-    assert.ok(roof.count > 0);
-    for (let i = 0; i < roof.count; i++) assert.equal(roof.getY(i), 107.5);
+    const geometry = group.children[1].geometry;
+    const position = geometry.getAttribute('position');
+    const normals = geometry.getAttribute('normal');
+    let roofVertices = 0;
+    for (let i = 0; i < position.count; i++) {
+      if (normals.getY(i) < 0.9) continue;
+      roofVertices++;
+      assert.equal(position.getY(i), 107.5);
+    }
+    assert.ok(roofVertices > 0);
   } finally {
     disposeTile(group);
   }

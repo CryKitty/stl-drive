@@ -33,15 +33,19 @@ from shapely.ops import transform
 from shapely.strtree import STRtree
 
 if __package__:
-    from . import surface
+    from . import surface, transport
 else:
     import surface
+    import transport
 
 SIZE = 500
 IMAGE_PIXELS = 512
 IMAGE_BLOCK = 6
-CORE_IMAGE_PIXELS = 1024
-CORE_IMAGE_BLOCK = 3
+CORE_IMAGE_PIXELS = 833
+CORE_IMAGE_BLOCK = 4
+DETAIL_PIXELS = 3333
+DETAIL_IMAGERY = ("https://stateimagery.msdis.missouri.edu/arcgis/rest/services/"
+                  "Missouri_6inch_Statewide_2023_2024_Dynamic/ImageServer/exportImage")
 IMAGERY = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage"
 STEP = 25
 SIDE = SIZE // STEP
@@ -285,6 +289,60 @@ def build_imagery(tiles, cache, sources, high_resolution=()):
     return images, skipped, core_delta
 
 
+def detail_imagery(i, j, cache):
+    left = ORIGIN[0] + i * SIZE
+    top = ORIGIN[1] - j * SIZE
+    url = DETAIL_IMAGERY + "?" + urlencode({
+        "bbox": f"{left},{top - SIZE},{left + SIZE},{top}",
+        "bboxSR": 26915, "imageSR": 26915, "size": f"{DETAIL_PIXELS},{DETAIL_PIXELS}",
+        "format": "jpg", "compressionQuality": 95, "bandIds": "0,1,2", "f": "image",
+    })
+    name = hashlib.sha256(url.encode()).hexdigest()[:20]
+    path = cache / f"msdis-{name}.jpg"
+    hashes = {}
+    for attempt in range(3):
+        try:
+            fetch(url, path, hashes)
+            with Image.open(path) as source:
+                image = source.convert("RGB")
+                if image.size != (DETAIL_PIXELS, DETAIL_PIXELS) or not image.getbbox():
+                    raise ValueError("empty or unexpectedly sized MSDIS export")
+            detail = cache / f"msdis-{name}-{DETAIL_PIXELS}.webp"
+            base = cache / f"msdis-{name}-{CORE_IMAGE_PIXELS}.webp"
+            image.save(detail, quality=81, method=3)
+            image.resize((CORE_IMAGE_PIXELS, CORE_IMAGE_PIXELS), Image.Resampling.LANCZOS).save(base, quality=84, method=3)
+            return (i, j), (base, detail), hashes
+        except (OSError, RuntimeError, ValueError) as error:
+            path.unlink(missing_ok=True)
+            if attempt == 2:
+                raise AerialBlockError(f"Missouri detail unavailable for tile {i},{j}: {error}") from error
+            cause = error.__cause__
+            wait = cause.headers.get("Retry-After", "") if isinstance(cause, HTTPError) else ""
+            time.sleep(int(wait) if wait.isdigit() else 2 ** (attempt + 1))
+
+
+def build_detail(core, cache, sources):
+    images = {}
+    skipped = 0
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        jobs = [executor.submit(detail_imagery, i, j, cache) for i, j in sorted(core)]
+        for job in as_completed(jobs):
+            try:
+                key, pair, hashes = job.result()
+                images[key] = pair
+                sources.update(hashes)
+            except AerialBlockError as error:
+                skipped += 1
+                print(f"Warning: {error}. Keeping the NAIP base.", file=sys.stderr, flush=True)
+    return images, skipped
+
+
+def payload_stats(sizes):
+    if not sizes:
+        return {"median": 0, "p90": 0}
+    return {"median": int(np.median(sizes)), "p90": int(np.percentile(sizes, 90))}
+
+
 class MapData(osmium.SimpleHandler):
     def __init__(self, boundary, tiles):
         super().__init__()
@@ -293,6 +351,8 @@ class MapData(osmium.SimpleHandler):
         self.tiles = tiles
         self.buildings = []
         self.spawn_roads = []
+        self.power_nodes = {}
+        self.power_lines = []
         self.primary_spawn = project(shapely.Point(*SPAWNS[0][1:]))
         self.skipped_osm_areas = 0
         self.skipped_osm_ways = 0
@@ -314,8 +374,19 @@ class MapData(osmium.SimpleHandler):
     def node(self, node):
         name = node.tags.get("name")
         tree = node.tags.get("natural") == "tree"
-        if not (name or tree) or not node.location.valid():
+        power = node.tags.get("power")
+        if not (name or tree or power in ("tower", "pole")) or not node.location.valid():
             return
+        if power in ("tower", "pole"):
+            point = project(shapely.Point(node.location.lon, node.location.lat))
+            if self.boundary.covers(point):
+                default = 23 if power == "tower" else 10
+                tag = node.tags.get("height", "")
+                try:
+                    length = float(tag.removesuffix("m").strip())
+                except ValueError:
+                    length = default
+                self.power_nodes[node.id] = point.x, point.y, power, round(max(4, min(100, length)), 2)
         if tree:
             point = project(shapely.Point(node.location.lon, node.location.lat))
             key = math.floor(point.x / SIZE), math.floor(point.y / SIZE)
@@ -329,8 +400,10 @@ class MapData(osmium.SimpleHandler):
             self.add_place(f"n{node.id}", name, style, point)
 
     def way(self, way):
+        if way.tags.get("power") == "line":
+            self.power_lines.append([node.ref for node in way.nodes])
         kind = way.tags.get("highway")
-        if kind not in ROAD_TYPES or way.tags.get("area") == "yes" or way.tags.get("tunnel") not in (None, "no"):
+        if kind not in ROAD_TYPES or way.tags.get("area") == "yes" or way.tags.get("tunnel") not in transport.TRUE_NEGATIVE:
             return
         try:
             geometry = project(shapely.from_wkb(self.wkb.create_linestring(way)))
@@ -341,6 +414,7 @@ class MapData(osmium.SimpleHandler):
             return
         tags = {k: way.tags[k] for k in (
             "maxspeed", "maxspeed:forward", "maxspeed:backward", "width", "lanes", "name",
+            "bridge", "layer", "tunnel", "ref",
         ) if k in way.tags}
         for index, line in enumerate(parts(geometry.intersection(self.boundary), "LineString")):
             if not line.is_empty and line.length > 0.05:
@@ -488,6 +562,7 @@ def elevation(path, tiles):
                 valid = [value for value in samples if value is not None and np.isfinite(value)]
                 foundations[key] = round(float(min(valid) if valid else height(x * SIZE + SIZE / 2, z * SIZE + SIZE / 2)), 2)
             building.append(foundations[key])
+    return height
 
 
 def write_json(path, obj):
@@ -536,7 +611,9 @@ def main():
             spawn["heading"] = heading
         spawns.append(spawn)
     microsoft_count = add_microsoft(world, args.cache, sources, args.microsoft_catalog)
-    elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
+    height = elevation(fetch(DEM, args.cache / "n39w091.tif", sources), tiles)
+    decks = transport.profiles(tiles, height, lambda kind, tags: 2 * (surface.road_buffer(kind, tags) - 1), SIZE)
+    poles, spans = transport.power_records(tiles, world.power_nodes, world.power_lines, height, SIZE)
     core = {key for key, tile in tiles.items() if world.primary_spawn.distance(tile["extent"].centroid) <= surface.CORE_METERS}
     lidar_keys = {key for key, tile in tiles.items()
                   if args.lidar_radius_km and world.primary_spawn.distance(tile["extent"]) <= args.lidar_radius_km * 1000}
@@ -568,7 +645,10 @@ def main():
     lidar_tiles = len(rasters)
     images, skipped_aerial_blocks, core_imagery_delta = build_imagery(tiles, args.cache, sources, core)
     visual = surface.enrich_visuals(tiles, rasters, images, core, SIZE, STEP)
-    builder = hashlib.sha256(Path(__file__).read_bytes() + Path(surface.__file__).read_bytes()).hexdigest()
+    detail, skipped_detail = build_detail(core, args.cache, sources)
+    base_images = {**images, **{key: pair[0] for key, pair in detail.items()}}
+    builder = hashlib.sha256(Path(__file__).read_bytes() + Path(surface.__file__).read_bytes() +
+                             Path(transport.__file__).read_bytes()).hexdigest()
     provenance = {"builder": builder, "sha256": sources, "lidar_radius_km": args.lidar_radius_km}
     snapshot = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:16]
     directory = args.out / snapshot
@@ -576,35 +656,49 @@ def main():
     for (x, z), tile in tiles.items():
         tile.pop("extent")
         write_json(directory / f"{x}_{z}.json", tile)
-        if (x, z) in images:
-            shutil.copyfile(images[x, z], directory / f"{x}_{z}.webp")
+        if (x, z) in base_images:
+            shutil.copyfile(base_images[x, z], directory / f"{x}_{z}.webp")
+        if (x, z) in detail:
+            shutil.copyfile(detail[x, z][1], directory / f"{x}_{z}-detail.webp")
+    payload = {
+        "tile_json_bytes": payload_stats([path.stat().st_size for path in directory.glob("*.json")]),
+        "base_webp_bytes": payload_stats([path.stat().st_size for path in base_images.values()]),
+        "detail_webp_bytes": payload_stats([pair[1].stat().st_size for pair in detail.values()]),
+    }
+    detail_bytes = sum(pair[1].stat().st_size for pair in detail.values())
     write_json(args.out / "sources.json", {
         "snapshot": snapshot, **provenance,
         "skipped_osm_areas": world.skipped_osm_areas,
         "skipped_osm_ways": world.skipped_osm_ways,
         "skipped_aerial_blocks": skipped_aerial_blocks,
         "lidar_tiles": lidar_tiles,
+        "elevated_ways": decks, "power_supports": poles, "power_spans": spans,
         "core_imagery_pixels": CORE_IMAGE_PIXELS,
-        "core_imagery_tiles": len(core & images.keys()),
+        "core_imagery_tiles": len(core & base_images.keys()),
+        "detail_imagery_pixels": DETAIL_PIXELS, "detail_imagery_tiles": len(detail),
+        "detail_imagery_skipped": skipped_detail, "detail_imagery_bytes": detail_bytes,
+        **payload,
         "core_imagery_delta_bytes": core_imagery_delta,
         **visual,
         "tile_count": len(tiles),
         "tile_bytes": sum(path.stat().st_size for path in directory.iterdir() if path.suffix in (".json", ".webp")),
-        "imagery_bytes": sum(path.stat().st_size for path in images.values()),
+        "imagery_bytes": sum(path.stat().st_size for path in base_images.values()) + detail_bytes,
     })
     temporary = args.out / "index.json.tmp"
     write_json(temporary, {
-        "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP, "imagery": "webp", "imageryPixels": IMAGE_PIXELS,
+        "version": 1, "snapshot": snapshot, "tileSize": SIZE, "step": STEP, "imagery": "webp", "surfaces": 1, "imageryPixels": IMAGE_PIXELS,
         "coverage": "St. Louis County and St. Louis City, Missouri (GEOIDs 29189, 29510)",
         "tiles": sorted(tiles), "spawns": spawns,
-        "missingImagery": sorted(tiles.keys() - images.keys()),
-        "highResolutionImagery": sorted(core & images.keys()),
+        "missingImagery": sorted(tiles.keys() - base_images.keys()),
+        "highResolutionImagery": sorted(core & base_images.keys()),
+        "detailImagery": sorted(detail), "detailImageryPixels": DETAIL_PIXELS,
     })
     temporary.replace(args.out / "index.json")
     total = sum(path.stat().st_size for path in directory.iterdir()) + sum(
         (args.out / name).stat().st_size for name in ("index.json", "sources.json")
     )
     print(f"Snapshot payload: {total:,} bytes ({total / 2**20:.1f} MiB) across {len(tiles):,} tiles", flush=True)
+    print(f"Tile payload median/p90 bytes: {payload}; {detail_bytes:,} bytes optional native detail", flush=True)
     count = visual["core_height_counts"]
     measured = count.get("measured", 0)
     coverage = measured / max(1, sum(count.values()))

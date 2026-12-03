@@ -4,6 +4,7 @@ import { carRectangle } from './geo.js';
 import { DrivingDisplay } from './hud.js';
 import { Controls } from './input.js';
 import { World } from './world.js';
+import { WORLD_BASE_URL } from './world-cache.js';
 import { updateTreeDetail } from './structures.js';
 import './style.css';
 
@@ -27,7 +28,7 @@ async function start() {
   sun.position.set(-95, 125, -50);
   scene.add(sun);
 
-  const camera = new THREE.PerspectiveCamera(59, 1, 0.16, 2700);
+  const camera = new THREE.PerspectiveCamera(59, 1, 0.16, 1450);
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
   renderer.setPixelRatio(0.85);
   viewport.append(renderer.domElement);
@@ -42,8 +43,10 @@ async function start() {
   camera.position.set(0, 4, -10);
   renderer.render(scene, camera);
 
-  const base = new URL(import.meta.env.VITE_WORLD_URL || './world/', document.baseURI);
-  const world = await World.open(scene, base);
+  const localWorld = new URL('./world/', document.baseURI);
+  const configured = import.meta.env.VITE_WORLD_BASE_URL || import.meta.env.VITE_WORLD_URL || WORLD_BASE_URL;
+  const base = new URL(configured.endsWith('/') ? configured : `${configured}/`, document.baseURI);
+  const world = await World.open(scene, base, localWorld);
   const sedan = new Sedan();
   scene.add(sedan.root);
   const desiredCamera = new THREE.Vector3();
@@ -87,6 +90,7 @@ async function start() {
 
   function requestSpawn(spawn) {
     requested = spawn;
+    world.support = undefined;
     active = false;
     accumulator = 0;
     display.root.hidden = true;
@@ -109,6 +113,7 @@ async function start() {
       status.textContent = `Waiting for a clear spawn at ${requested.name}…`;
       return;
     }
+    world.syncSupport(startX, startZ, yaw);
     sedan.reset(startX, startZ, yaw, world.roadAt(startX, startZ, yaw)?.limit ?? 25);
     requested = undefined;
     active = true;
@@ -144,7 +149,7 @@ async function start() {
     const dt = Math.min(0.07, (now - previousTime) / 1000);
     previousTime = now;
     const focus = requested ?? sedan;
-    world.stream(focus.x, focus.z);
+    world.stream(focus.x, focus.z, focus.yaw ?? focus.heading);
     updateTreeDetail(world.tiles, focus.x, focus.z);
     if (requested) placeCar();
     const state = input.read();
@@ -158,6 +163,7 @@ async function start() {
       accumulator += dt;
       while (accumulator >= tick) {
         sedan.step(world, state, tick);
+        world.syncSupport(sedan.x, sedan.z, sedan.yaw);
         accumulator -= tick;
       }
       sedan.render(world);
