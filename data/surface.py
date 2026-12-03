@@ -304,6 +304,8 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
     counts, core_counts = Counter(), Counter()
     measurements = {}
     roof_samples = {}
+    wall_samples = {}
+    wall_crossovers = {}
     crossovers = {}
     trees = 0
     for key, tile in tiles.items():
@@ -339,6 +341,18 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
                         roof_samples[ident] = np.rint(np.median(pixels, axis=0)).astype(int).tolist()
                     else:
                         crossovers.setdefault(ident, []).append(pixels)
+                edge = polygon.buffer(1.4).difference(polygon.buffer(-0.65))
+                rr, cc, mask = pixels_inside(edge, key, tile_size, image.shape[0])
+                if mask.any():
+                    pixels = image[rr, cc][mask]
+                    # Prefer parcel/roof edge tones to bright vegetation and deep shadows.
+                    neutral = pixels[(pixels[:, 0].astype(float) >= pixels[:, 1] * 0.88)
+                                     & (pixels.mean(axis=1) > 40)]
+                    selected = neutral if len(neutral) >= 5 else pixels
+                    if tile["extent"].covers(edge):
+                        wall_samples[ident] = np.rint(np.median(selected, axis=0)).astype(int).tolist()
+                    else:
+                        wall_crossovers.setdefault(ident, []).append(selected)
         if canopy is not None:
             for _, kind, tags, points in tile["roads"]:
                 if len(points) >= 2:
@@ -355,6 +369,10 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
         if ident not in roof_samples:
             roof_samples[ident] = np.rint(np.median(np.concatenate(samples), axis=0)).astype(int).tolist()
 
+    for ident, samples in wall_crossovers.items():
+        if ident not in wall_samples:
+            wall_samples[ident] = np.rint(np.median(np.concatenate(samples), axis=0)).astype(int).tolist()
+
     visual = {}
     core_seen = set()
     core_roof_heights = []
@@ -367,7 +385,7 @@ def enrich_visuals(tiles, rasters, images, core, tile_size, dem_step):
                                                      np.concatenate([item[1] for item in visits])) if visits else None
                 height_source = "measured" if measured is not None else "tagged" if height_fallback(tags) else "default"
                 counts[height_source] += 1
-                visual[ident] = ([measured, roof_samples.pop(ident, None)], height_source)
+                visual[ident] = ([measured, roof_samples.pop(ident, None), wall_samples.pop(ident, None)], height_source)
             detail, height_source = visual[ident]
             if key in core and ident not in core_seen:
                 core_seen.add(ident)
